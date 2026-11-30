@@ -14,9 +14,9 @@ jobs:
       - name: Get version
         id: get-version
         run: |
-          if ("${{ github.ref_name }}" -imatch "^release/")
+          if ("$env:GITHUB_REF_NAME" -imatch "^release/")
           {
-              $VERSION="${{ github.ref_name }}" -ireplace '^release/v?'
+              $VERSION="$env:GITHUB_REF_NAME" -ireplace '^release/v?'
               "version=$VERSION" >> $env:GITHUB_OUTPUT
               "skip=false" >> $env:GITHUB_OUTPUT
           }
@@ -47,15 +47,16 @@ jobs:
         run: |
           $Parameters = @{
               PackageIdentifier = "WinDirStat.WinDirStat"
-              PackageVersion = "${{ needs.get-version.outputs.version }}"
-              ReleaseRepository = "${{ github.repository }}"
-              ReleaseTag = "${{ github.ref_name }}"
+              PackageVersion = "$env:PACKAGE_VERSION"
+              ReleaseRepository = "$env:GITHUB_REPOSITORY"
+              ReleaseTag = "$env:GITHUB_REF_NAME"
               ReleaseNotesUrl = "https://github.com/windirstat/windirstat/blob/master/CHANGELOG.md" +
-                  "#windirstat-${{ needs.get-version.outputs.version }}"
+                  "#windirstat-$env:PACKAGE_VERSION"
           }
           .\.github\scripts\Publish-WinGetPackage.ps1 @Parameters
         shell: pwsh
         env:
+          PACKAGE_VERSION: ${{ needs.get-version.outputs.version }}
           GH_TOKEN: ${{ secrets.WINGET_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
           KOMAC_FORK_OWNER: ${{ github.repository_owner }}
@@ -70,18 +71,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download "${{ github.ref_name }}" --pattern "WinDirStat-x86.msi" --pattern "WinDirStat-x64.msi" --dir publish --clobber
+          gh release download "$env:GITHUB_REF_NAME" --pattern "WinDirStat-x86.msi" --pattern "WinDirStat-x64.msi" --dir publish --clobber
           $missing = "publish\WinDirStat-x86.msi", "publish\WinDirStat-x64.msi" | Where-Object { -not (Test-Path -LiteralPath $_) }
           if ($missing) { throw "Missing release asset(s): $($missing -join ', ')" }
         shell: pwsh
       - name: Build Chocolatey package
+        env:
+          PACKAGE_VERSION: ${{ needs.get-version.outputs.version }}
         run: |
           Set-Location setup\chocolatey
           .\update.cmd
           if ($LASTEXITCODE -ne 0) { throw "update.cmd failed with exit code $LASTEXITCODE." }
 
           [xml]$nuspec = Get-Content -LiteralPath WinDirStat.nuspec
-          $releaseVersion = "${{ needs.get-version.outputs.version }}"
+          $releaseVersion = "$env:PACKAGE_VERSION"
           if ($nuspec.package.metadata.version -ne $releaseVersion)
           {
               throw "Chocolatey package version '$($nuspec.package.metadata.version)' does not match release tag '$releaseVersion'."
