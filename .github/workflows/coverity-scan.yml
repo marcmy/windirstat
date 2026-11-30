@@ -15,7 +15,7 @@ jobs:
   coverity_scan:
     name: Scan
     if: github.repository == 'marcmy/windirstat' && github.ref == 'refs/heads/master'
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 45
     environment:
       name: coverity-scan
@@ -73,14 +73,16 @@ jobs:
           "COVERITY_BIN=$($tool.DirectoryName)" >> $env:GITHUB_ENV
 
       - name: Capture WinDirStat x64 build
+        id: capture
         timeout-minutes: 30
         shell: pwsh
         run: |
           $vswhere = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer\vswhere.exe'
-          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          $vs = & $vswhere -latest -version '[17.0,18.0)' -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
           if (!$vs) { throw 'Visual Studio C++ tools not found' }
           Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
           Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          if ($env:VCToolsVersion -notlike '14.4*') { throw "Expected VS 2022 v143 compiler, found $env:VCToolsVersion" }
           & (Join-Path $env:COVERITY_BIN 'cov-configure.exe') --msvc
           if ($LASTEXITCODE -ne 0) { throw 'Coverity compiler configuration failed' }
           $msbuild = (Get-Command MSBuild.exe -ErrorAction Stop).Source
@@ -88,12 +90,12 @@ jobs:
           $compiler = (Get-Command cl.exe -ErrorAction Stop).Source
           Write-Host "MSVC: $compiler ($((Get-Item -LiteralPath $compiler).VersionInfo.FileVersion))"
           Write-Host 'Starting serial Coverity capture (MSBuild /m:1, compiler /MP disabled).'
-          & (Join-Path $env:COVERITY_BIN 'cov-build.exe') --dir $captureDir $msbuild windirstat.sln /m:1 /nr:false /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:CoverityCapture=true /p:ExternalCompilerOptions=/DPRODUCTION=0 /v:normal
+          & (Join-Path $env:COVERITY_BIN 'cov-build.exe') --dir $captureDir $msbuild windirstat.sln /m:1 /nr:false /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /p:CoverityCapture=true /p:ExternalCompilerOptions=/DPRODUCTION=0 /v:normal
           if ($LASTEXITCODE -ne 0) { throw 'Coverity capture failed' }
           if (!(Test-Path -LiteralPath (Join-Path $captureDir 'build-log.txt'))) { throw 'Coverity capture log missing' }
 
       - name: Show capture diagnostics on failure
-        if: failure()
+        if: ${{ always() && steps.capture.outcome != 'success' }}
         shell: pwsh
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'cov-int/build-log.txt'
