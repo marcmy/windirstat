@@ -10,8 +10,7 @@ on:
     paths:
       - .github/workflows/sync-upstream.yml
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: sync-upstream
@@ -45,6 +44,8 @@ jobs:
           fi
 
   sync:
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     timeout-minutes: 20
 
