@@ -16,7 +16,7 @@ jobs:
     name: Scan
     if: github.repository == 'marcmy/windirstat' && github.ref == 'refs/heads/master'
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 45
     environment:
       name: coverity-scan
       deployment: false
@@ -56,6 +56,7 @@ jobs:
           "COVERITY_BIN=$($tool.DirectoryName)" >> $env:GITHUB_ENV
 
       - name: Capture WinDirStat x64 build
+        timeout-minutes: 30
         shell: pwsh
         run: |
           $vswhere = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -66,9 +67,22 @@ jobs:
           & (Join-Path $env:COVERITY_BIN 'cov-configure.exe') --msvc
           if ($LASTEXITCODE -ne 0) { throw 'Coverity compiler configuration failed' }
           $msbuild = (Get-Command MSBuild.exe -ErrorAction Stop).Source
-          & (Join-Path $env:COVERITY_BIN 'cov-build.exe') --dir cov-int $msbuild windirstat.sln /m /nr:false /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:ExternalCompilerOptions=/DPRODUCTION=0
+          $captureDir = Join-Path $env:RUNNER_TEMP 'cov-int'
+          $compiler = (Get-Command cl.exe -ErrorAction Stop).Source
+          Write-Host "MSVC: $compiler ($((Get-Item -LiteralPath $compiler).VersionInfo.FileVersion))"
+          Write-Host 'Starting serial Coverity capture (MSBuild /m:1, compiler /MP disabled).'
+          & (Join-Path $env:COVERITY_BIN 'cov-build.exe') --dir $captureDir $msbuild windirstat.sln /m:1 /nr:false /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:CoverityCapture=true /p:ExternalCompilerOptions=/DPRODUCTION=0 /v:normal
           if ($LASTEXITCODE -ne 0) { throw 'Coverity capture failed' }
-          if (!(Test-Path -LiteralPath cov-int/build-log.txt)) { throw 'Coverity capture log missing' }
+          if (!(Test-Path -LiteralPath (Join-Path $captureDir 'build-log.txt'))) { throw 'Coverity capture log missing' }
+
+      - name: Show capture diagnostics on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'cov-int/build-log.txt'
+          if (Test-Path -LiteralPath $log) {
+            Get-Content -LiteralPath $log -Tail 100
+          }
 
       - name: Compress and submit capture
         shell: pwsh
@@ -79,7 +93,7 @@ jobs:
         run: |
           if ($env:COVERITY_SCAN_PROJECT_ID -notmatch '^\d+$') { throw 'Set COVERITY_SCAN_PROJECT_ID to the numeric Coverity project ID.' }
           $archive = Join-Path $env:RUNNER_TEMP 'windirstat-coverity.tar.xz'
-          & tar.exe -cJf $archive cov-int
+          & tar.exe -cJf $archive -C $env:RUNNER_TEMP cov-int
           if ($LASTEXITCODE -ne 0) { throw 'Capture compression failed' }
           Write-Host "Archive bytes: $((Get-Item -LiteralPath $archive).Length)"
           $version = (git rev-parse --short=12 HEAD).Trim()
