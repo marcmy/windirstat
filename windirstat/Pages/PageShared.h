@@ -86,7 +86,7 @@ protected:
     template<typename T>
     void Stage(Setting<T>& setting, T value)
     {
-        Stage([&setting, value = std::move(value)] mutable { setting.Obj() = std::move(value); });
+        Stage([&setting, value = std::move(value)]() mutable { setting.Obj() = std::move(value); });
     }
     void Stage(std::function<void()> commit) { m_pending.push_back(std::move(commit)); }
     void StageEffect(std::function<void()> effect) { m_effects.push_back(std::move(effect)); }
