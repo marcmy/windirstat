@@ -566,7 +566,7 @@ void HilbertMooreTreeMap::ArrangeChildren(const std::span<const ULONGLONG> weigh
     {
         positiveWeights.assign(weights.size(), 1.0);
         positiveIndices.resize(weights.size());
-        std::iota(positiveIndices.begin(), positiveIndices.end(), 0uz);
+        std::iota(positiveIndices.begin(), positiveIndices.end(), size_t{0});
     }
 
     std::vector prefix(positiveWeights.size() + 1, 0.0);
