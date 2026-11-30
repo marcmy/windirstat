@@ -4,7 +4,8 @@ param(
     [string[]] $MsiPath,
     [string] $OutputFolder,
     [string] $ExpectedVersion,
-    [switch] $AllowBuildNumber
+    [switch] $AllowBuildNumber,
+    [switch] $RequireDownloadSources
 )
 
 $ErrorActionPreference = 'Stop'
@@ -64,6 +65,24 @@ function Read-MsiTable {
     }
 }
 
+function Get-MsiProperties {
+    param($Database)
+    $properties = @{}
+    Read-MsiTable $Database 'SELECT * FROM `Property`' | ForEach-Object { $properties[$_.Property] = $_.Value }
+    return $properties
+}
+
+function Assert-ActionOrder {
+    param([hashtable] $Sequence, [string[]] $Actions)
+    $previous = 0
+    foreach ($action in $Actions) {
+        if (-not $Sequence.ContainsKey($action) -or $Sequence[$action] -le $previous) {
+            throw "Missing or out-of-order installer action $action in $($Actions -join ' -> ')"
+        }
+        $previous = $Sequence[$action]
+    }
+}
+
 try {
     foreach ($path in $MsiPath) {
         $path = (Resolve-Path -LiteralPath $path).Path
@@ -77,9 +96,12 @@ try {
             }
             $languages = @($template.Split(';')[1].Split(',') | ForEach-Object { [int] $_ })
             $transforms = @(Read-MsiTable $database 'SELECT `Name` FROM `_Storages`')
-            $baseProperties = @{}
-            Read-MsiTable $database 'SELECT * FROM `Property`' | ForEach-Object {
-                $baseProperties[$_.Property] = $_.Value
+            $baseProperties = Get-MsiProperties $database
+            if ($RequireDownloadSources) {
+                $github = 'https://github.com/windirstat/windirstat/releases/download/release'
+                if ($baseProperties.SOURCELIST -cne "$github/v$($baseProperties.ProductVersion)/") {
+                    throw "Incorrect version-specific download sources: $path"
+                }
             }
             $appPathsKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\WinDirStat.exe'
             $appPaths = @(Read-MsiTable $database "SELECT * FROM ``Registry`` WHERE ``Key`` = '$appPathsKey'")
@@ -132,11 +154,8 @@ try {
                 if ($language -ne [int] $baseProperties.ProductLanguage) {
                     $database.ApplyTransform(":$language", 32) | Out-Null
                 }
-                $properties = @{}
-                Read-MsiTable $database 'SELECT * FROM `Property`' | ForEach-Object {
-                    $properties[$_.Property] = $_.Value
-                }
-                foreach ($property in @('ProductCode', 'ProductVersion', 'UpgradeCode')) {
+                $properties = Get-MsiProperties $database
+                foreach ($property in @('ProductCode', 'ProductVersion', 'UpgradeCode', 'SOURCELIST')) {
                     if ($properties[$property] -ne $baseProperties[$property]) {
                         throw "Transform $language changes ${property}: $path"
                     }
@@ -174,12 +193,12 @@ try {
                 }
                 $uiDetection = @(Read-MsiTable $database (
                     'SELECT * FROM `InstallUISequence` WHERE `Action` = ''FindRelatedProducts'''))
-                if ($uiDetection.Count -ne 1 -or -not $sequence.ContainsKey('FindRelatedProducts') -or
-                    $sequence.FindRelatedProducts -ge $sequence.MigrateFeatureStates -or
-                    $sequence.MigrateFeatureStates -ge $sequence.RemoveExistingProducts -or
-                    $sequence.InstallInitialize -ge $sequence.RemoveExistingProducts -or
-                    $sequence.RemoveExistingProducts -ge $sequence.InstallFiles) {
-                    throw "Upgrade actions are missing or incorrectly ordered: $path"
+                if ($uiDetection.Count -ne 1) { throw "Interactive installs omit upgrade detection: $path" }
+                Assert-ActionOrder $sequence FindRelatedProducts,MigrateFeatureStates,RemoveExistingProducts,InstallFiles
+                Assert-ActionOrder $sequence InstallInitialize,RemoveExistingProducts
+                if ($RequireDownloadSources) {
+                    Assert-ActionOrder $sequence InstallInitialize,RegisterUpgradeSources,InstallExecute,`
+                        RemoveExistingProducts,ProcessComponents
                 }
                 $results.Add([pscustomobject] @{
                     Package = $path; Language = $language; ProductVersion = $properties.ProductVersion
