@@ -11,12 +11,12 @@ jobs:
       - name: Get version
         id: get-version
         run: |
-          Write-Host "github.ref_name: ${{ github.ref_name }}"
-          Write-Host "github.ref: ${{ github.ref }}"        
+          Write-Host "github.ref_name: $env:GITHUB_REF_NAME"
+          Write-Host "github.ref: $env:GITHUB_REF"        
           # Finding the version from beta tag name
-          if ("${{ github.ref_name }}" -imatch "^beta/")
+          if ("$env:GITHUB_REF_NAME" -imatch "^beta/")
           {
-              $VERSION="${{ github.ref_name }}" -ireplace '^beta/v?' -ireplace '/', '.'
+              $VERSION="$env:GITHUB_REF_NAME" -ireplace '^beta/v?' -ireplace '/', '.'
               "version=$VERSION" >> $env:GITHUB_OUTPUT
               "skip=false" >> $env:GITHUB_OUTPUT
           }
@@ -45,13 +45,14 @@ jobs:
         run: |
           $Parameters = @{
               PackageIdentifier = "WinDirStat.WinDirStat.Beta"
-              PackageVersion = "${{ steps.get-version.outputs.version }}"
-              ReleaseRepository = "${{ github.repository }}"
-              ReleaseTag = "${{ github.ref_name }}"
+              PackageVersion = "$env:PACKAGE_VERSION"
+              ReleaseRepository = "$env:GITHUB_REPOSITORY"
+              ReleaseTag = "$env:GITHUB_REF_NAME"
           }
           .\.github\scripts\Publish-WinGetPackage.ps1 @Parameters
         shell: pwsh
         env:
+          PACKAGE_VERSION: ${{ steps.get-version.outputs.version }}
           GH_TOKEN: ${{ secrets.WINGET_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
           KOMAC_FORK_OWNER: ${{ github.repository_owner }}
