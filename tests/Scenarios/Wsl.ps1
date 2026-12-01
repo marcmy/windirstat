@@ -124,12 +124,13 @@ function Test-WslRefresh {
         'The tree initially holds its twelve files'
 
     # A refreshed folder deep inside the distribution is listed again by the helper from that folder
-    Invoke-WslRoot $distro 'head -c 777 /dev/zero > "$1/tree/added.bin"' @($fixture.Linux) | Out-Null
+    Invoke-WslRoot $distro 'head -c 777 /dev/zero > "$1/tree/added.bin"; touch "$1/tree/empty-dir/scanned" "$1/tree/empty-dir/replaced"' `
+        @($fixture.Linux) | Out-Null
     Select-AppRows $app $list 'tree'
     Wait-Until { (Get-AppCommandState $app 'ID_REFRESH_SELECTED').Enabled } 'The folder can be refreshed' | Out-Null
     Invoke-AppCommand $app 'ID_REFRESH_SELECTED' -Wait
-    Assert-Equal ([NativeListViewHelper]::GetItemTexts($list, 6)[(Find-AppRow $list 'tree')]) '13' `
-        'Refreshing the folder adds the new file but does not enter the tmpfs mounted inside it'
+    Assert-Equal ([NativeListViewHelper]::GetItemTexts($list, 6)[(Find-AppRow $list 'tree')]) '15' `
+        'Refreshing the folder sees the new files and leaves the mounted tmpfs unentered'
 
     # A mount point refreshed on its own stays unentered, as in the first listing
     Select-AppRows $app $list 'mnt'
@@ -435,11 +436,23 @@ function Test-WslDiskCleanup {
     $runner = New-TestRunner
     $rows = Invoke-ScanReport $runner @($root) 'physical-disk'
 
-    # Represent the disk as a distribution from a saved scan without mounting or touching a live distribution.
+    # Represent the disk as a distribution from a saved scan without mounting or touching a live distribution. The
+    # distribution holds one file of the disk's size, so every folder total in the report matches its contents.
     $share = '\\wsl.localhost\wds-fixture-' + [guid]::NewGuid().ToString('N')
     $row = $rows | Where-Object Name -EQ $disk
+    $content = $row.PSObject.Copy()
+    $content.Name = "$share\content.bin"
+    $content.'WinDirStat Attributes' = '0x00002008'
     $row.Name = $share
     $row.'WinDirStat Attributes' = '0x00002004'
+    $row.Files = 1
+    $row.Folders = 0
+    foreach ($folder in @($rows | Where-Object {
+        $disk.StartsWith($_.Name.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) })) {
+        $folder.Folders = [long]$folder.Folders + 1
+    }
+    $index = [Array]::IndexOf($rows, $row)
+    $rows = @($rows[0..$index]) + $content + @($rows | Select-Object -Skip ($index + 1))
     $snapshot = Join-Path $Context.Root 'virtual-disk.csv'
     $rows | Export-Csv -LiteralPath $snapshot -NoTypeInformation -Encoding utf8
     $app = Start-TestApp -Runner $runner -Report $snapshot -Roots @($root)
@@ -447,8 +460,7 @@ function Test-WslDiskCleanup {
     Expand-AppDirectory $app $list 'holder' $share
     Select-AppRows $app $list @('holder')
     Invoke-AppCommand $app 'ID_CLEANUP_EMPTY_FOLDER' -Wait
-    Assert-True ([IO.Directory]::Exists([IO.Path]::GetDirectoryName($disk)) -and -not [IO.File]::Exists($disk)) `
-        'Empty Folder removes the physical virtual disk represented by the saved distribution'
+    Assert-True ([IO.File]::Exists($disk)) 'Empty Folder preserves a virtual disk absent from the physical scan'
 }
 
 Register-Scenario wsl.scan Wsl 'The WSL helper retries noexec storage and lists share names without entering mounts' `
@@ -459,7 +471,7 @@ Register-Scenario wsl.hardlinks Wsl 'Filtering and partial refresh count WSL har
     Test-WslHardlinks -Tags Wsl,Desktop,Persistence -Requires Windows,Wsl,Desktop
 Register-Scenario wsl.interruption Wsl 'Silent WSL helpers and error output do not block pause or stop' `
     Test-WslInterruption -Tags Wsl,Desktop,Race -Requires Windows,Wsl,Desktop
-Register-Scenario wsl.disk-cleanup Wsl 'Emptying a virtual disk folder uses its physical children' `
+Register-Scenario wsl.disk-cleanup Wsl 'Emptying a host folder preserves a disk represented by a guest tree' `
     Test-WslDiskCleanup -Tags Desktop,Filesystem -Requires Windows,Desktop
 Register-Scenario wsl.disk Wsl 'A running distribution''s disk is listed as its files and reopens from a report' `
     Test-WslDiskScan -Tags Wsl,Desktop,Persistence,External -Requires Windows,Wsl,Desktop

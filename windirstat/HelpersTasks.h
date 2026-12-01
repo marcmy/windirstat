@@ -8,6 +8,9 @@
 
 #include "pch.h"
 #include "ProgressDlg.h"
+#include "SmartPointer.h"
+
+class CItem;
 
 constexpr auto signum(auto x) noexcept { return x < 0 ? -1 : x == 0 ? 0 : 1; }
 constexpr auto usignum(auto x, auto y) noexcept { return x < y ? -1 : x == y ? 0 : 1; }
