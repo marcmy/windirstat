@@ -78,6 +78,11 @@ bool FolderExists(const std::wstring& path) noexcept;
 bool DriveExists(const std::wstring& path, bool checkAccess = true) noexcept;
 bool IsLocalDrive(const std::wstring& path) noexcept;
 std::wstring GetVolumeName(const std::wstring& rootPath);
+using DeletionHandle = SmartPointer<HANDLE, decltype(&CloseHandle)>;
+using ScannedDirectoryPins = std::unordered_map<const CItem*, DeletionHandle>;
+DeletionHandle OpenScannedEntry(const CItem* item, const std::wstring& path, bool remove, DWORD share);
+bool PinScannedDirectory(CItem* dir, ScannedDirectoryPins& pins, std::vector<CItem*>& refresh);
+bool DeleteEntry(HANDLE handle);
 
 // Path utilities
 std::wstring QueryDosDevicePath(const std::wstring& drive);

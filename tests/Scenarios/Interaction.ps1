@@ -789,10 +789,10 @@ function Test-VerifiedFileOperation {
 function Test-DeduplicateGroups {
     param($Context, $Case)
     $root = $Context.Fixture
-    $paths = @(foreach ($group in 1..5) {
+    $paths = @(foreach ($group in 1..6) {
         foreach ($member in 'a', 'b') { New-TestFile (Join-Path $root "group-$group-$member.bin") 32768 $group }
     })
-    foreach ($i in 2, 3) { [IO.File]::WriteAllText(($paths[$i] + ':notes'), 'shared') }
+    foreach ($i in 2, 3, 10, 11) { [IO.File]::WriteAllText(($paths[$i] + ':notes'), 'shared') }
     foreach ($i in 6, 7) { [IO.File]::WriteAllText(($paths[$i] + ':notes'), "note-$i") }
     $app = Start-TestApp @($root) -Settings @{ DupeView = @{ ScanForDuplicates = 1 } }
     Get-AppList $app -AllFiles | Out-Null
@@ -808,13 +808,14 @@ function Test-DeduplicateGroups {
     [IO.File]::WriteAllBytes($paths[5], $edited)
     $hashes = @($paths | Get-FileHash | ForEach-Object Hash)
     $writer = [IO.File]::Open($paths[9], 'Open', 'ReadWrite', 'ReadWrite, Delete')
+    $streamWriter = [IO.File]::Open(($paths[11] + ':notes'), 'Open', 'ReadWrite', 'ReadWrite, Delete')
     try {
         Invoke-AppCommand $app 'ID_CLEANUP_CREATE_HARDLINK'
         $warning = Wait-Until { Get-AppDialog $app 'IDC_MESSAGE_LISTVIEW' } 'Unverified duplicate pairs are reported'
         $failed = Get-DialogControl $warning 'IDC_MESSAGE_LISTVIEW'
-        Assert-Equal ([NativeListViewHelper]::GetItemCount($failed)) 3 'Three unverified pairs are skipped'
+        Assert-Equal ([NativeListViewHelper]::GetItemCount($failed)) 4 'Four unverified pairs are skipped'
         Close-AppDialog $warning -ButtonName 'OK'
-    } finally { $writer.Dispose() }
+    } finally { $streamWriter.Dispose(); $writer.Dispose() }
     Wait-AppIdle $app
     $identities = @($paths | ForEach-Object { Get-FileIdentity $_ })
     Assert-Equal $identities[0].Id $identities[1].Id 'The first hash group shares a physical file after deduplication'
@@ -824,6 +825,7 @@ function Test-DeduplicateGroups {
     Assert-True ($identities[4].Id -ne $identities[5].Id -and $identities[6].Id -ne $identities[7].Id) `
         'Differing contents and named streams keep independent files'
     Assert-True ($identities[8].Id -ne $identities[9].Id) 'An active writer keeps its original file'
+    Assert-True ($identities[10].Id -ne $identities[11].Id) 'An active named-stream writer keeps its original file'
     foreach ($i in 6, 7) {
         Assert-Equal ([IO.File]::ReadAllText(($paths[$i] + ':notes'))) "note-$i" 'Named stream survives'
     }
@@ -1053,6 +1055,8 @@ function Test-CleanupReparseReplacement {
     New-TestJunction (Join-Path $root 'known-junction') $outside
     $app = Start-TestApp @($root) -Settings @{ Options = @{ ExcludeJunctions = 1 } }
     $list = Get-AppList $app -AllFiles
+    [IO.File]::WriteAllText((Join-Path $readOnly.FullName 'new.txt'), 'keep')
+    Expand-AppDirectory $app $list 'beta' 'untouched.txt'
     Select-AppRows $app $list @('known-junction')
     Assert-True (-not (Get-AppCommandState $app 'ID_CLEANUP_EMPTY_FOLDER').Enabled) `
         'Empty Folder is disabled on a scanned junction'

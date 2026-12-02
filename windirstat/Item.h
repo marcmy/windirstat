@@ -169,7 +169,6 @@ public:
     {
         return IsTypeOrFlag(ITF_WSL) && (GetParent() == nullptr || !GetParent()->IsTypeOrFlag(ITF_WSL));
     }
-    std::shared_ptr<StorageSource> GetStorageSource(bool renew = false) const;
     ScanResult GetScanResult() const;
     void SetScanResult(ScanResult result);
     static void ReconcileScanResults(CItem* root, bool cancelled = false);
