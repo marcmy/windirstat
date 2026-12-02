@@ -406,6 +406,46 @@ Register-Scenario s3.connection.200 S3 'A recent S3 target resumes scanning afte
 Register-Scenario s3.recents S3 'Recent targets, credential isolation, removal, and persistence' `
     Test-StorageRecentTargets -Tags External,Persistence -Requires Windows,Desktop,S3 -Data @{ Protocol = 's3' }
 
+function Test-S3ScopedRefresh {
+    param($Context, $Case)
+    $endpoint = $env:WDS_S3_TEST_ENDPOINT
+    Invoke-RestMethod "$endpoint/__control?seed=delete&delete=" | Out-Null
+    $target = Get-StorageDeletionTarget 's3'
+    $runner = New-S3Runner -NoCredentials
+    Set-StorageTestCredential $target 'windirstat-test' 'windirstat-test-secret' 'temporary-test-token'
+    $before = (Invoke-RestMethod "$endpoint/__stats").storageConnections
+    $app = Start-TestApp -Runner $runner -Roots @($target) -Hidden
+    $list = Get-AppListWithRow $app 'folder' 'The remote tree is listed'
+    Expand-AppDirectory $app $list 'folder' 'visible.txt'
+    Expand-AppDirectory $app $list 'unicode' 'café 雪.txt'
+    $dates = [NativeListViewHelper]::GetItemTexts($list, 8)
+    $older = $dates[(Find-AppRow $list 'keep.txt')]
+    $newer = $dates[(Find-AppRow $list 'visible.txt')]
+    Assert-True ($older -and $newer -and $older -ne $newer) 'The fixture has two different modification times'
+    Assert-Equal $dates[(Find-AppRow $list $target)] $newer 'The newest descendant supplies the root date'
+    Wait-Until {
+        $active = (Invoke-RestMethod "$endpoint/__stats").activeStorageConnections
+        @($active | Where-Object { $_ -gt $before }).Count -eq 0
+    } 'The idle scan releases its own connections' -Seconds 5 | Out-Null
+
+    Select-AppRows $app $list @('visible.txt', 'café 雪.txt')
+    Invoke-AppCommand $app 'ID_CLEANUP_DELETE' -Wait
+    Assert-Equal (Find-AppRow $list 'unicode' -Optional) -1 'The last object disappearing removes its implicit prefix'
+    $dates = [NativeListViewHelper]::GetItemTexts($list, 8)
+    foreach ($name in 'folder', $target) {
+        Assert-Equal $dates[(Find-AppRow $list $name)] $older 'Scoped refresh lowers ancestor modification times'
+    }
+
+    Select-AppRows $app $list 'log?.txt'
+    Invoke-AppCommand $app 'ID_FILTER_EXCLUDE_ITEM' -Wait
+    Invoke-AppCommand $app 'ID_REFRESH_ALL' -Wait
+    Assert-True ((Find-AppRow $list 'log1.txt' -Optional) -ge 0) 'The other matching filename survives a full refresh'
+    Assert-Equal (Find-AppRow $list 'log?.txt' -Optional) -1 'A literal question mark can be excluded independently'
+}
+
+Register-Scenario s3.scoped-refresh S3 'Remote dates, implicit prefixes, literal names, and idle connections' `
+    Test-S3ScopedRefresh -Tags External -Requires Windows,NativeLists,S3
+
 function Test-S3FlatPlan {
     param($Context, $Case)
     $runner = New-S3Runner

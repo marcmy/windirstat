@@ -7,7 +7,9 @@
 #include "pch.h"
 #include "HelpersTasks.h"
 #include "FinderBasic.h"
+#include <ktmw32.h>
 
+#pragma comment(lib,"ktmw32.lib")
 #pragma comment(lib,"powrprof.lib")
 #pragma comment(lib,"wbemuuid.lib")
 #pragma comment(lib,"virtdisk.lib")
@@ -196,6 +198,76 @@ std::wstring GetVolumeName(const std::wstring& rootPath)
         static_cast<DWORD>(volumeName.size()), nullptr, nullptr, nullptr, nullptr, 0);
     volumeName.resize(wcslen(volumeName.data()));
     return volumeName;
+}
+
+DeletionHandle OpenScannedEntry(const CItem* item, const std::wstring& path, const bool remove, const DWORD share)
+{
+    // Pin the entry itself and compare its scanned type, file ID and link kind before using its name.
+    const DWORD access = remove ? DELETE | (item->GetAttributes() & FILE_ATTRIBUTE_READONLY ?
+        FILE_WRITE_ATTRIBUTES : 0) : 0;
+    DeletionHandle handle(CloseHandle, CreateFile(path.c_str(), FILE_READ_ATTRIBUTES | access, share, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    BY_HANDLE_FILE_INFORMATION info{};
+    FILE_ATTRIBUTE_TAG_INFO tag{};
+    if (!handle.IsValid() || !GetFileInformationByHandle(handle, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+        !GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof(tag))) return { CloseHandle };
+
+    // Paths pass only through symbolic links and mount points, so only those must match a link in the scan. A scan
+    // root is whatever its path reached, link or not, so only its type is compared.
+    const bool link = tag.ReparseTag == IO_REPARSE_TAG_SYMLINK || tag.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT;
+    const ULONGLONG index = ULONGLONG{ info.nFileIndexHigh } << 32 | info.nFileIndexLow;
+    if (bool(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == item->IsTypeOrFlag(IT_DIRECTORY, IT_DRIVE) &&
+        (item->IsScanRoot() || item->IsWslRoot() || (item->GetIndex() == 0 || item->GetIndex() == index) &&
+            link == item->IsTypeOrFlag(ITRP_SYMLINK, ITRP_MOUNT, ITRP_JUNCTION))) return handle;
+    handle.Release();
+    SetLastError(ERROR_FILE_NOT_FOUND);
+    return { CloseHandle };
+}
+
+bool PinScannedDirectory(CItem* dir, ScannedDirectoryPins& pins, std::vector<CItem*>& refresh)
+{
+    // A selected path must remain under the scanned directories, including followed links, during the operation.
+    if (dir == nullptr || !dir->IsTypeOrFlag(IT_DIRECTORY, IT_DRIVE)) return true;
+    if (const auto found = pins.find(dir); found != pins.end()) return found->second.IsValid();
+    if (!dir->IsScanRoot() && !dir->IsWslRoot() && !PinScannedDirectory(dir->GetParent(), pins, refresh)) return false;
+
+    const bool pinned = pins.try_emplace(dir, OpenScannedEntry(dir, dir->GetPathLong(), false, FILE_SHARE_READ))
+        .first->second.IsValid();
+    if (!pinned) refresh.push_back(dir->GetParent() ? dir->GetParent() : dir);
+    return pinned;
+}
+
+bool DeleteEntry(const HANDLE handle)
+{
+    // A POSIX disposition unlinks the name at once, even while others hold the entry open, so a parent can follow.
+    constexpr auto FileDispositionInfoEx = static_cast<FILE_INFO_BY_HANDLE_CLASS>(21);
+    DWORD flags = 0x13; // delete, POSIX semantics, ignore the read-only attribute
+    if (SetFileInformationByHandle(handle, FileDispositionInfoEx, &flags, sizeof(flags))) return true;
+    if (GetLastError() == ERROR_DIR_NOT_EMPTY) return false;
+
+    // Older Windows versions and other file systems remove one entry once its last handle closes.
+    FILE_DISPOSITION_INFO disposition{ .DeleteFile = TRUE };
+    if (SetFileInformationByHandle(handle, FileDispositionInfo, &disposition, sizeof(disposition))) return true;
+    if (GetLastError() != ERROR_ACCESS_DENIED) return false;
+
+    // Restore the current attributes if a read-only entry cannot be removed.
+    FILE_BASIC_INFO original{};
+    if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &original, sizeof(original)) ||
+        !(original.FileAttributes & FILE_ATTRIBUTE_READONLY))
+    {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return false;
+    }
+    const DWORD cleared = original.FileAttributes & ~FILE_ATTRIBUTE_READONLY;
+    FILE_BASIC_INFO change{ .FileAttributes = cleared ? cleared : FILE_ATTRIBUTE_NORMAL };
+    if (!SetFileInformationByHandle(handle, FileBasicInfo, &change, sizeof(change))) return false;
+    if (SetFileInformationByHandle(handle, FileDispositionInfo, &disposition, sizeof(disposition))) return true;
+    const DWORD error = GetLastError();
+    change.FileAttributes = original.FileAttributes;
+    SetFileInformationByHandle(handle, FileBasicInfo, &change, sizeof(change));
+    SetLastError(error);
+    return false;
 }
 
 // Path utilities
@@ -620,15 +692,18 @@ DWORD CreateHardlinkFromFile(const std::wstring& sourcePath, const std::wstring&
     std::error_code ec;
     if (std::filesystem::equivalent(sourcePath, targetPath, ec)) return ERROR_SUCCESS;
 
-    // Keep both names and their streams stable while they are compared and the source is linked.
-    const auto open = [](const std::wstring& path)
+    // A transacted writer excludes changes to every stream and both names until the replacement commits.
+    const SmartPointer transaction(CloseHandle, CreateTransaction(nullptr, nullptr, 0, 0, 0, 0, nullptr));
+    if (!transaction.IsValid()) return GetLastError();
+    const auto open = [&](const std::wstring& path, const DWORD access = GENERIC_READ)
     {
-        return SmartPointer(CloseHandle, CreateFile(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+        return SmartPointer(CloseHandle, CreateFileTransacted(path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr,
+            transaction, nullptr, nullptr));
     };
-    auto source = open(sourcePath);
+    auto source = open(sourcePath, GENERIC_READ | FILE_WRITE_ATTRIBUTES);
     if (!source.IsValid()) return GetLastError();
-    auto target = open(targetPath);
+    auto target = open(targetPath, GENERIC_READ | FILE_WRITE_ATTRIBUTES);
     if (!target.IsValid()) return GetLastError();
 
     // Compare the names, lengths and bytes of every data stream, including the unnamed stream.
@@ -641,7 +716,8 @@ DWORD CreateHardlinkFromFile(const std::wstring& sourcePath, const std::wstring&
             return ERROR_NOT_SUPPORTED;
 
         WIN32_FIND_STREAM_DATA data{};
-        const SmartPointer search(FindClose, FindFirstStreamW(path.c_str(), FindStreamInfoStandard, &data, 0));
+        const SmartPointer search(FindClose, FindFirstStreamTransactedW(path.c_str(), FindStreamInfoStandard,
+            &data, 0, transaction));
         if (!search.IsValid()) return GetLastError();
         do { streams.emplace_back(data.cStreamName, data.StreamSize.QuadPart); }
         while (FindNextStreamW(search, &data));
@@ -681,22 +757,14 @@ DWORD CreateHardlinkFromFile(const std::wstring& sourcePath, const std::wstring&
         }
     }
 
-    // Link the verified source beside the target, then rename the link over the target in one step.
-    if (progress.IsCancelled()) return ERROR_CANCELLED;
-    GUID guid;
-    if (FAILED(CoCreateGuid(&guid))) return ERROR_GEN_FAILURE;
-    std::array<WCHAR, GUIDSTRING_MAX> guidText;
-    (void) StringFromGUID2(guid, guidText.data(), static_cast<int>(guidText.size()));
-    const std::wstring tempPath = targetPath.substr(0, targetPath.find_last_of(L'\\') + 1) + guidText.data();
-    if (!CreateHardLink(tempPath.c_str(), sourcePath.c_str(), nullptr)) return GetLastError();
-
-    // Renaming the link needs both files closed; do not leave the temporary link behind on failure.
+    // NTFS retains the file locks after close and rolls back both namespace changes on failure or cancellation.
     source.Release();
     target.Release();
-    if (MoveFileEx(tempPath.c_str(), targetPath.c_str(), MOVEFILE_REPLACE_EXISTING)) return ERROR_SUCCESS;
-    const DWORD error = GetLastError();
-    DeleteFile(tempPath.c_str());
-    return error;
+    if (progress.IsCancelled()) return ERROR_CANCELLED;
+    if (!DeleteFileTransacted(targetPath.c_str(), transaction) ||
+        !CreateHardLinkTransacted(targetPath.c_str(), sourcePath.c_str(), nullptr, transaction)) return GetLastError();
+    if (progress.IsCancelled()) return ERROR_CANCELLED;
+    return CommitTransaction(transaction) ? ERROR_SUCCESS : GetLastError();
 }
 
 // File hashing

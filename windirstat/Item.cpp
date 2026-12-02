@@ -444,11 +444,6 @@ CItem* CItem::AddFile(const Finder& finder, ScanBatch& batch)
     return child;
 }
 
-std::shared_ptr<StorageSource> CItem::GetStorageSource(const bool renew) const
-{
-    return IsTypeOrFlag(ITF_REMOTE) ? StorageSource::Open(GetEnumRoot()->GetNameView(), renew) : nullptr;
-}
-
 ScanResult CItem::GetScanResult() const
 {
     if (!IsTypeOrFlag(IT_DRIVE, IT_DIRECTORY)) return { ScanOutcome::Complete, {} };

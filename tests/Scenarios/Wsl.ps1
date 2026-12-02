@@ -114,12 +114,10 @@ function Test-WslRefresh {
     $app = Start-TestApp -Roots @($fixture.Windows) -Settings @{
         Options = @{ UseFastScanEngine = 1; ExcludeSymbolicLinksFile = 0 }
     } -Hidden
-    $list = Wait-Until {
-        foreach ($control in [TestDesktop]::Children($app.Window)) {
-            if ([TestDesktop]::Class($control) -ne 'SysListView32') { continue }
-            if ('tree' -in [NativeListViewHelper]::GetItemTexts($control)) { return $control }
-        }
-    } 'The scanned WSL tree is listed'
+    $list = Get-AppListWithRow $app 'tree' 'The scanned WSL tree is listed'
+    Select-AppRows $app $list 'bound'
+    Assert-True (-not (Get-AppCommandState $app 'ID_CLEANUP_EMPTY_FOLDER').Enabled) `
+        'Empty Folder is disabled on a native bind mount'
     Assert-Equal ([NativeListViewHelper]::GetItemTexts($list, 6)[(Find-AppRow $list 'tree')]) '12' `
         'The tree initially holds its twelve files'
 
@@ -131,6 +129,21 @@ function Test-WslRefresh {
     Invoke-AppCommand $app 'ID_REFRESH_SELECTED' -Wait
     Assert-Equal ([NativeListViewHelper]::GetItemTexts($list, 6)[(Find-AppRow $list 'tree')]) '15' `
         'Refreshing the folder sees the new files and leaves the mounted tmpfs unentered'
+
+    # A mount protects its selected subtree. An ordinary guest folder can remove its scanned files.
+    Select-AppRows $app $list 'tree'
+    Invoke-AppCommand $app 'ID_CLEANUP_EMPTY_FOLDER' -Wait
+    Assert-True ([IO.File]::Exists($fixture.Windows + '\tree\inner-mnt\inside')) 'The nested mount retains its file'
+    Assert-True ([IO.File]::Exists($fixture.Windows + '\tree\added.bin')) 'The mounted subtree stays intact'
+    [void][NativeListViewHelper]::PostRight($list)
+    Wait-Until { (Find-AppRow $list 'empty-dir' -Optional) -ge 0 } 'The ordinary guest directory is listed' | Out-Null
+    Invoke-WslRoot $distro 'chmod 777 "$1/tree/empty-dir"; mv "$1/tree/empty-dir/replaced" "$1/old-file";
+        touch "$1/tree/empty-dir/after-scan" "$1/tree/empty-dir/replaced"' @($fixture.Linux) | Out-Null
+    Select-AppRows $app $list 'empty-dir'
+    Invoke-AppCommand $app 'ID_CLEANUP_EMPTY_FOLDER' -Wait
+    Assert-True ([IO.File]::Exists($fixture.Windows + '\tree\empty-dir\replaced')) 'The replacement guest file survives'
+    Assert-True ([IO.File]::Exists($fixture.Windows + '\tree\empty-dir\after-scan')) 'The unscanned guest file survives'
+    Assert-True (-not [IO.File]::Exists($fixture.Windows + '\tree\empty-dir\scanned')) 'The scanned guest file is removed'
 
     # A mount point refreshed on its own stays unentered, as in the first listing
     Select-AppRows $app $list 'mnt'
@@ -346,6 +359,35 @@ function Get-WslTestDisk {
     }
     return ''
 }
+
+function Test-WslHostCleanup {
+    param($Context, $Case)
+    $root = $Context.Fixture
+    $guest = [IO.Directory]::CreateDirectory((Join-Path $root 'guest'))
+    [IO.Directory]::CreateDirectory((Join-Path $guest.FullName 'guest-empty')) | Out-Null
+    $runner = New-TestRunner @{ Options = @{ ShowRemoveEmptyFoldersPrompt = 1 } }
+    $rows = Invoke-ScanReport $runner @($root) 'host'
+    $share = '\\wsl.localhost\wds-fixture-' + [guid]::NewGuid().ToString('N')
+    foreach ($row in $rows) {
+        if ($row.Name.StartsWith($guest.FullName, [StringComparison]::OrdinalIgnoreCase)) {
+            $row.Name = $share + $row.Name.Substring($guest.FullName.Length)
+            $row.'WinDirStat Attributes' = '0x00002004'
+        }
+    }
+    $snapshot = Join-Path $Context.Root 'wsl-host.csv'
+    $rows | Export-Csv -LiteralPath $snapshot -NoTypeInformation -Encoding utf8
+    $app = Start-TestApp -Runner $runner -Report $snapshot -Roots @($root)
+    $list = Get-AppList $app -AllFiles
+    Expand-AppDirectory $app $list $share 'guest-empty'
+    Select-AppRows $app $list @($root)
+    Invoke-AppCommand $app 'ID_CLEANUP_REMOVE_EMPTY'
+    Wait-AppIdle $app -Seconds 5
+    Assert-True ((Find-AppRow $list 'guest-empty' -Optional) -ge 0) `
+        'Host cleanup leaves virtual directories in the loaded model'
+}
+
+Register-Scenario wsl.host-cleanup Wsl 'Host cleanup offers no directories inside a virtual disk' `
+    Test-WslHostCleanup -Tags Desktop,Filesystem -Requires Windows,Desktop
 
 function Test-WslDiskScan {
     param($Context, $Case)

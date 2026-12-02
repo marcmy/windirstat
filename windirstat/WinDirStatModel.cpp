@@ -743,11 +743,25 @@ void CWinDirStatModel::OnCleanupDelete(const UINT id)
     std::array<DeletionBatch, 3> batches{};
     for (CItem* item : items)
     {
-        std::unordered_set<CItem*> sources;
-        for (const auto* item : remoteItems)
-            if (sources.insert(item->GetEnumRoot()).second) item->GetStorageSource(true);
-        std::wstring error;
-        CProgressDlg(0, CProgressDlg::Flags::None, GetMainWindow(), [&](CProgressDlg* pdlg)
+        if (queued(item)) continue;
+        const auto kind = item->IsTypeOrFlag(ITF_REMOTE) ? DeletionKind::Remote :
+            item->IsTypeOrFlag(ITF_MTP) || toTrashBin || microsoft ? DeletionKind::Shell : DeletionKind::Native;
+        auto& batch = batches[std::to_underlying(kind)];
+        batch.kind = kind;
+        batch.toTrashBin = toTrashBin;
+        batch.emptyOnly = emptyOnly;
+        batch.items.push_back(item);
+
+        // Remote prefixes contribute only their scanned files. The shell reports its own progress.
+        if (kind == DeletionKind::Remote) batch.estimate += item->IsTypeOrFlag(IT_FILE) ? 1 : item->GetFilesCount();
+        if (kind == DeletionKind::Native) batch.estimate += (emptyOnly ? 0 : 1) + item->GetItemsCount();
+
+        // Emptying a folder leaves it for a later deletion to take
+        if (!emptyOnly) m_deletionItems.insert(item);
+    }
+    {
+        const std::scoped_lock lock(m_deletionMutex);
+        for (auto& batch : batches)
         {
             if (batch.items.empty()) continue;
             if (m_deleting) m_deletionProgress->Queue(batch.estimate);
@@ -778,67 +792,12 @@ void CWinDirStatModel::RunDeletions(CProgressDlg& progress)
     {
         DeletionBatch batch;
         {
-            // Initialize COM on whichever thread executes the shell operation
-            const ComApartmentScope com;
-            if (!com) return;
-
-            // Configure one shell operation for filesystem and MTP items
-            CComPtr<IFileOperation> fileOperation;
-            if (FAILED(::CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&fileOperation))) ||
-                FAILED(fileOperation->SetOwnerWindow(hwnd)) ||
-                FAILED(fileOperation->SetOperationFlags(opFlags)))
-                return;
-            // Let the shell recurse over the physical selection, including virtual disks shown as folders in the scan.
-            std::vector<SmartPointer<HANDLE, decltype(&CloseHandle)>> folders;
-            if (!emptyOnly)
-            {
-                const auto selection = CreateShellItemArray(itemsToDelete, true);
-                if (selection == nullptr || FAILED(fileOperation->DeleteItems(selection))) return;
-            }
-            else for (const CItem* item : itemsToDelete)
-            {
-                // A portable device exposes its children through the shell namespace.
-                if (item->IsTypeOrFlag(ITF_MTP))
-                {
-                    const SmartPointer pidl(CoTaskMemFree, CreateShellPidl(item));
-                    CComPtr<IShellItem> folder;
-                    CComPtr<IEnumShellItems> children;
-                    if (!pidl || FAILED(SHCreateItemFromIDList(pidl, IID_PPV_ARGS(&folder))) ||
-                        FAILED(folder->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(&children))) ||
-                        (children && FAILED(fileOperation->DeleteItems(children)))) return;
-                    continue;
-                }
-
-                // Pin the physical directory and reject junctions substituted since the scan.
-                auto& handle = folders.emplace_back(CloseHandle, CreateFile(item->GetPathLong().c_str(),
-                    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-                FILE_ATTRIBUTE_TAG_INFO info{};
-                if (!handle.IsValid() || !GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &info,
-                    sizeof(info)) || !(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
-                    ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && IsReparseTagNameSurrogate(info.ReparseTag)))
-                {
-                    // Refresh from the parents so a replaced directory is rediscovered without following its stale path.
-                    refreshLocalParents = true;
-                    return;
-                }
-
-                // Enumerate live filesystem entries, including hidden children and virtual disk files.
-                FinderBasic finder;
-                for (bool found = finder.FindFile(item); found; found = finder.FindNext())
-                {
-                    CComPtr<IShellItem> child;
-                    if (progress && progress->IsCancelled()) return;
-                    const auto path = finder.GetFilePath();
-                    if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&child))) ||
-                        FAILED(fileOperation->DeleteItem(child, nullptr))) return;
-                }
-                if (finder.GetResult().outcome != ScanOutcome::Complete) return;
-            }
-            const HRESULT res = progress == nullptr ? fileOperation->PerformOperations() :
-                PerformCancellableOperations(fileOperation, opFlags, [progress] { return progress->IsCancelled(); });
-            if (res != S_OK) VTRACE(L"File Operation Failed: {}", TranslateError(res));
-        };
+            const std::scoped_lock lock(m_deletionMutex);
+            if (m_deletions.empty() || m_deletionAborted || progress.IsCancelled()) return;
+            batch = std::move(m_deletions.front());
+            m_deletions.pop_front();
+            progress.NextBatch(batch.estimate);
+        }
 
         // Our dialog shows remote and silent work; Microsoft's dialogs show the shell's own
         ShowWindowAsync(progress.Handle(), !microsoft || batch.kind == DeletionKind::Remote ? SW_SHOWNA : SW_HIDE);

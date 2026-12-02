@@ -37,6 +37,7 @@ public sealed class WdsStorageFixture
     private string azureEndpoint, davEndpoint;
     private long signed, rejected, downloads, retries, delayed, deletions, deleted, deleteDelayed;
     private long listings, flatListings, batches, storageConnections, activeDav, maxActiveDav;
+    private readonly ConcurrentDictionary<long, byte> activeStorageConnections = new();
 
     private sealed record Request(string Method, string Path, string RawQuery,
         Dictionary<string, string> Headers, Dictionary<string, string> Query, byte[] Body);
@@ -98,11 +99,11 @@ public sealed class WdsStorageFixture
         using (client)
         using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
         {
+            long storageConnection = 0;
             try
             {
                 using var stream = client.GetStream();
                 using var reader = new StreamReader(stream, Encoding.Latin1, false, 4096, true);
-                bool storageConnection = false;
                 while (true)
                 {
                     string first = await reader.ReadLineAsync(timeout.Token);
@@ -125,10 +126,10 @@ public sealed class WdsStorageFixture
                     int question = line[1].IndexOf('?');
                     string path = question < 0 ? line[1] : line[1][..question];
                     string query = question < 0 ? "" : line[1][(question + 1)..];
-                    if (!path.StartsWith("/__", StringComparison.Ordinal) && !storageConnection)
+                    if (!path.StartsWith("/__", StringComparison.Ordinal) && storageConnection == 0)
                     {
-                        storageConnection = true;
-                        Interlocked.Increment(ref storageConnections);
+                        storageConnection = Interlocked.Increment(ref storageConnections);
+                        activeStorageConnections.TryAdd(storageConnection, 0);
                     }
                     var response = await Respond(new(line[0], path, query, headers, ParseQuery(query),
                         Encoding.Latin1.GetBytes(body)));
@@ -143,6 +144,10 @@ public sealed class WdsStorageFixture
             catch (Exception error) when (error is IOException or SocketException or OperationCanceledException)
             {
                 // A cancelled scan closes its connection before the delayed fixture response is sent.
+            }
+            finally
+            {
+                if (storageConnection != 0) activeStorageConnections.TryRemove(storageConnection, out _);
             }
         }
     }
@@ -177,6 +182,7 @@ public sealed class WdsStorageFixture
                 deleted = Interlocked.Read(ref deleted), deleteSlow = Interlocked.Read(ref deleteDelayed),
                 listings = Interlocked.Read(ref listings), flatListings = Interlocked.Read(ref flatListings),
                 batches = Interlocked.Read(ref batches), storageConnections = Interlocked.Read(ref storageConnections),
+                activeStorageConnections = activeStorageConnections.Keys.ToArray(),
                 maxActiveDav = Interlocked.Read(ref maxActiveDav)
             });
             if (request.Path == "/__deletions")
@@ -265,9 +271,7 @@ public sealed class WdsStorageFixture
             Interlocked.Increment(ref downloads);
             return new(405, "");
         }
-        if (dav && request.Headers.GetValueOrDefault("Depth") != "1") return new(400, "");
-        if (s3 && request.Path == "/windirstat-delete" && deleteMode == "list-failure" &&
-            !query.ContainsKey("delimiter") && query.ContainsKey("continuation-token")) return new(403, "");
+        if (dav && request.Headers.GetValueOrDefault("Depth") is not ("0" or "1")) return new(400, "");
         Interlocked.Increment(ref listings);
         if (!query.ContainsKey("delimiter")) Interlocked.Increment(ref flatListings);
         string mode = dav ? request.Path.Trim('/') : request.Path.Trim('/').Split('/')[^1];
@@ -313,7 +317,7 @@ public sealed class WdsStorageFixture
             Interlocked.Increment(ref delayed);
             await Task.Delay(s3 ? 15000 : 10000);
         }
-        return s3 ? S3Listing(request, mode) : dav ? DavListing(mode) : AzureListing(mode);
+        return s3 ? S3Listing(request, mode) : dav ? DavListing(mode, request.Headers["Depth"] == "0") : AzureListing(mode);
     }
 
     private static Response Json(object value) => new(200, JsonSerializer.Serialize(value), "application/json");
@@ -398,9 +402,10 @@ public sealed class WdsStorageFixture
         {
             // S3 form-encodes listed keys, so a space arrives as a plus.
             string key = Xml(Uri.EscapeDataString(entry.Key).Replace("%20", "+"));
+            string modified = entry.Key == "folder/visible.txt" ? "2026-07-01T00:00:00.000Z" : Modified;
             if (entry.Value) xml.Append("<CommonPrefixes><Prefix>" + key + "</Prefix></CommonPrefixes>");
             else xml.Append($"<Contents><Key>{key}</Key><Size>{sizes[entry.Key]}</Size>" +
-                $"<LastModified>{Modified}</LastModified></Contents>");
+                $"<LastModified>{modified}</LastModified></Contents>");
         }
         if (more)
         {
@@ -422,22 +427,24 @@ public sealed class WdsStorageFixture
             "<NextMarker>" + marker + "</NextMarker></EnumerationResults>");
     }
 
-    private static Response DavListing(string mode)
+    private static string DavCollection(string href) =>
+        "<d:response><d:href>" + Xml(href) + "</d:href><d:propstat><d:prop>" +
+        "<d:resourcetype><d:collection/></d:resourcetype></d:prop>" +
+        "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>";
+
+    private static Response DavListing(string mode, bool selfOnly)
     {
         // Exercise self-collection metadata, unrepresentable names, and collection work queued before an error.
         string prefix = "/" + mode + "/";
-        string self = "<d:response><d:href>" + prefix + "</d:href><d:propstat><d:prop>" +
-            "<d:resourcetype><d:collection/></d:resourcetype></d:prop>" +
-            "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>";
-        if (mode == "delete-partial") self += "<d:response><d:href>" + prefix +
-            "locked/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype>" +
-            "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>";
+        string self = DavCollection(prefix);
+        if (!selfOnly && mode == "delete-partial") self += DavCollection(prefix + "locked/");
         if (mode == "empty-date")
         {
             self = self.Replace("</d:prop>",
                 "<d:getlastmodified>Wed, 01 Jan 2025 00:00:00 GMT</d:getlastmodified></d:prop>");
-            return new(207, "<d:multistatus xmlns:d=\"DAV:\">" + self + "</d:multistatus>");
         }
+        if (selfOnly || mode == "empty-date")
+            return new(207, "<d:multistatus xmlns:d=\"DAV:\">" + self + "</d:multistatus>");
         string href = prefix + "file.txt";
         if (mode is "oversize" or "oversize-queued") href = prefix + new string('a', 65536);
         if (mode == "oversize-escaped") href = prefix + string.Concat(Enumerable.Repeat("%25", 22000));
@@ -550,6 +557,8 @@ public sealed class WdsStorageFixture
         {
             if (!late)
             {
+                objects.Add("log?.txt", 1);
+                objects.Add("log1.txt", 2);
                 objects.Add("same/", 11);
                 objects.Add("empty/", 17);
                 objects.Add("invalid/control\u0001.bin", 1);
