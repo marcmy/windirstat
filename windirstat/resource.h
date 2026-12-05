@@ -432,6 +432,7 @@
 #define ID_WATCHER_START                32967
 #define ID_WDS_CONTROL                  32968
 #define ID_FILE_SELECT_CLOUD            32969
+#define ID_VIEW_ZOOM_ANIMATION          32971
 #define ID_TREEMAP_SHOW_FOLDER_SIZES    32975
 #define IDS_APP_TITLE                   57344
 #define IDS_AUTHOR_EMAIL                57345
