@@ -47,11 +47,13 @@ Status values:
 | --- | --- | --- |
 | 1690640, 1690645, 1690648, 1690656, 1690660, 1690665, 1690668, 1690671, 1690676, 1690752, 1690757, 1690759, 1690760, 1690761, 1690762, 1690768, 1690779, 1690788, 1690789, 1690794 | various | Upstream (not changed). These are copies that could be moves, a big parameter passed by value, and `auto` copies. None is on a scan hot path. |
 
+## Reviewed with event traces
+
+| CID | Location | Verdict |
+| --- | --- | --- |
+| 1690644 | `FinderRemote.cpp` `RemoteRequest` `closeRequest` | Intentional. `WaitForSingleObject(state.closed, INFINITE)` waits for WinHTTP's handle-closing callback before the callback state and buffers are released. The event was checked for null when it was created, and an infinite wait on a valid handle can only return `WAIT_OBJECT_0`, so there is nothing to check. |
+| 1690763 | `MainFrame.Commands.cpp` `RebuildToolBar` / `LayoutWatcherFilter` | False positive. `LayoutWatcherFilter` dereferences `m_fileTabbedView` only when the watcher filter box has keyboard focus. That box can't have focus before `OnCreate` sets `m_fileTabbedView`, and `m_fileTabbedView` is never reset afterwards. |
+
 ## Not yet reviewed
 
-These need the Coverity event trace to identify the flagged line.
-
-| CID | Location | Reason |
-| --- | --- | --- |
-| 1690644 | `FinderRemote.cpp` lambda (`operator ()`) | Many lambdas in the file; the trace is needed to find which return value is unchecked. |
-| 1690763 | `MainFrame.Commands.cpp` `RebuildToolBar` | The only null check (`m_pMainWnd`) returns early, and the dereference that follows it is not visible from reading the function. |
+Nothing outstanding as of the 2026-12-07 scan.
