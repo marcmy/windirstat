@@ -52,6 +52,7 @@ jobs:
     outputs:
       candidate_sha: ${{ steps.merge.outputs.candidate_sha }}
       original_sha: ${{ steps.merge.outputs.original_sha }}
+      conflict_sha: ${{ steps.merge.outputs.conflict_sha }}
     steps:
       - name: Check out fork branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -82,11 +83,14 @@ jobs:
           merge_status=0
           git merge --no-commit --no-ff upstream/master || merge_status=$?
 
-          # Keep the fork's workflow layer unchanged.
-          git rm -r -f --ignore-unmatch .github/workflows
-          if git cat-file -e "$original_head:.github/workflows" 2>/dev/null; then
-            git checkout "$original_head" -- .github/workflows
-          fi
+          # Preserve the fork's automation and dependency update settings.
+          fork_paths=(.github/workflows .github/actions .github/scripts .github/dependabot.yml)
+          for path in "${fork_paths[@]}"; do
+            git rm -r -q -f --ignore-unmatch -- "$path"
+            if git cat-file -e "$original_head:$path" 2>/dev/null; then
+              git checkout "$original_head" -- "$path"
+            fi
+          done
 
           # resource.h is generated and upstream may renumber nearly every ID.
           # Rebuild it from upstream and re-add the one fork-specific command ID
@@ -138,9 +142,10 @@ jobs:
           # Clean merges and explicitly reconciled generated IDs still sync unattended.
           unresolved="$(git diff --name-only --diff-filter=U)"
           if [[ -n "$unresolved" ]]; then
-            echo "::error::Unresolved merge conflicts remain:"
+            echo "::notice::Upstream merge conflicts require review."
             printf '%s\n' "$unresolved"
-            exit 1
+            echo "conflict_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
           if [[ "$merge_status" -ne 0 ]] && ! git rev-parse -q --verify MERGE_HEAD >/dev/null; then
@@ -169,6 +174,35 @@ jobs:
           path: ${{ runner.temp }}/sync-candidate.bundle
           if-no-files-found: error
           retention-days: 1
+
+  report-conflict:
+    needs: sync
+    if: needs.sync.outputs.conflict_sha != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Check out fork branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Open upstream conflict pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FORK_BRANCH: master
+          UPSTREAM_REF: ${{ needs.sync.outputs.conflict_sha }}
+          UPSTREAM_NAME: windirstat/windirstat@master
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/windirstat/windirstat.git "$UPSTREAM_REF"
+          bash .github/scripts/create-upstream-conflict-pr.sh
 
   stage-candidate:
     needs: sync
