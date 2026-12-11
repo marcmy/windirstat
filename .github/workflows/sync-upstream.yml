@@ -83,11 +83,14 @@ jobs:
           merge_status=0
           git merge --no-commit --no-ff upstream/master || merge_status=$?
 
-          # Keep the fork's workflow layer unchanged.
-          git rm -r -f --ignore-unmatch .github/workflows
-          if git cat-file -e "$original_head:.github/workflows" 2>/dev/null; then
-            git checkout "$original_head" -- .github/workflows
-          fi
+          # Preserve the fork's automation and dependency update settings.
+          fork_paths=(.github/workflows .github/actions .github/scripts .github/dependabot.yml)
+          for path in "${fork_paths[@]}"; do
+            git rm -r -q -f --ignore-unmatch -- "$path"
+            if git cat-file -e "$original_head:$path" 2>/dev/null; then
+              git checkout "$original_head" -- "$path"
+            fi
+          done
 
           # resource.h is generated and upstream may renumber nearly every ID.
           # Rebuild it from upstream and re-add the one fork-specific command ID
