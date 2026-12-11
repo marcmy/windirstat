@@ -1,4 +1,4 @@
-﻿// WinDirStat - Windows Directory Statistics
+// WinDirStat - Directory Statistics
 // Copyright © WinDirStat Team
 //
 // SPDX-License-Identifier: GPL-3.0-or-later

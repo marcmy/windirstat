@@ -38,16 +38,6 @@ struct Fat32Extension
     BYTE reserved[12];
 };
 
-struct FatVolumeExtension
-{
-    BYTE driveNumber;
-    BYTE state;
-    BYTE signature;
-    DWORD serialNumber;
-    char label[11];
-    char fileSystem[8];
-};
-
 struct FatDirectoryEntry
 {
     BYTE name[11];
@@ -79,77 +69,37 @@ struct FatLongEntry
 
 static_assert(sizeof(FatBootHeader) == 36 && sizeof(Fat32Extension) == 28);
 static_assert(sizeof(FatDirectoryEntry) == 32 && sizeof(FatLongEntry) == 32);
-static_assert(sizeof(FatVolumeExtension) == 26 && offsetof(FatVolumeExtension, state) == 1);
-
-// FAT format markers and limits; cluster-count cutoffs are exclusive.
-constexpr size_t FatEntryBytes = sizeof(FatDirectoryEntry);
-constexpr size_t FatLongNameCharacters = std::size(FatLongEntry{}.name1) +
-    std::size(FatLongEntry{}.name2) + std::size(FatLongEntry{}.name3);
-constexpr size_t FatMaxLongNameEntries = 20;
-constexpr size_t FatShortBaseLength = 8;
-constexpr size_t FatShortExtensionLength = 3;
-constexpr BYTE FatDeletedEntry = 0xE5;
-constexpr BYTE FatEscapedInitial = 0x05;
-constexpr BYTE FatLastNameFragment = 0x40;
-constexpr wchar_t FatNamePadding = 0xFFFF;
-constexpr BYTE FatVolumeLabel = 0x08;
-constexpr BYTE FatLongNameAttributes = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN |
-    FILE_ATTRIBUTE_SYSTEM | FatVolumeLabel;
-constexpr BYTE FatReservedAttributes = 0xC0;
-constexpr BYTE FatLowercaseBase = 0x08;
-constexpr BYTE FatLowercaseExtension = 0x10;
-constexpr WORD FatBootSignature = 0xAA55;
-constexpr BYTE FatNearJump = 0xE9;
-constexpr BYTE FatShortJump = 0xEB;
-constexpr BYTE FatNoOperation = 0x90;
-constexpr DWORD FatMaxSectorBytes = 4096;
-constexpr DWORD FatMaxSectorsPerCluster = 128;
-constexpr DWORD FatMaxClusterBytes = 64 * 1024;
-constexpr DWORD FatFirstDataCluster = 2;
-constexpr DWORD Fat12ClusterLimit = 4085;
-constexpr DWORD Fat16ClusterLimit = 65525;
-constexpr DWORD Fat12ClusterMask = 0x0FFF;
-constexpr DWORD Fat32ClusterMask = 0x0FFFFFFF;
-constexpr DWORD Fat12ReservedCluster = 0x0FF0;
-constexpr DWORD Fat16ReservedCluster = 0xFFF0;
-constexpr DWORD Fat32ReservedCluster = 0x0FFFFFF0;
-constexpr DWORD FatEndOfChainOffset = 8;
-constexpr WORD Fat32ActiveFatMask = 0x000F;
-constexpr WORD Fat32MirroringDisabled = 0x0080;
-constexpr WORD Fat32ValidFlags = Fat32ActiveFatMask | Fat32MirroringDisabled;
 
 bool FatRecovery::ParseBoot(const std::span<const BYTE> bytes,
     const ULONGLONG deviceLength, Geometry& geometry)
 {
     geometry = {};
-    if (bytes.size() < BootSectorBytes ||
-        Read<WORD>(bytes, BootSectorBytes - sizeof(WORD)) != FatBootSignature) return false;
+    if (bytes.size() < 512 || Read<WORD>(bytes, 510) != 0xaa55) return false;
     const auto boot = Read<FatBootHeader>(bytes, 0);
-    if ((boot.jump[0] != FatNearJump && (boot.jump[0] != FatShortJump || boot.jump[2] != FatNoOperation)) ||
-        !std::has_single_bit(boot.sectorSize) ||
-        boot.sectorSize < BootSectorBytes || boot.sectorSize > FatMaxSectorBytes ||
-        !std::has_single_bit(boot.sectorsPerCluster) || boot.sectorsPerCluster > FatMaxSectorsPerCluster ||
-        DWORD(boot.sectorSize) * boot.sectorsPerCluster > FatMaxClusterBytes ||
+    if ((boot.jump[0] != 0xe9 && (boot.jump[0] != 0xeb || boot.jump[2] != 0x90)) ||
+        !std::has_single_bit(boot.sectorSize) || boot.sectorSize < 512 || boot.sectorSize > 4096 ||
+        !std::has_single_bit(boot.sectorsPerCluster) || boot.sectorsPerCluster > 128 ||
+        DWORD(boot.sectorSize) * boot.sectorsPerCluster > 65536 ||
         boot.reservedSectors == 0 || boot.fatCount == 0 || deviceLength > LLONG_MAX) return false;
     const auto extended = Read<Fat32Extension>(bytes, sizeof(boot));
     const ULONGLONG sectors = boot.sectors16 != 0 ? boot.sectors16 : boot.sectors32;
     const ULONGLONG fatSectors = boot.fatSectors16 != 0 ? boot.fatSectors16 : extended.fatSectors;
-    const ULONGLONG rootSectors = (ULONGLONG(boot.rootEntries) * FatEntryBytes + boot.sectorSize - 1) / boot.sectorSize;
+    const ULONGLONG rootSectors = (ULONGLONG(boot.rootEntries) * 32 + boot.sectorSize - 1) / boot.sectorSize;
     const ULONGLONG root = boot.reservedSectors + boot.fatCount * fatSectors;
     const ULONGLONG data = root + rootSectors;
     if (fatSectors == 0 || sectors > deviceLength / boot.sectorSize || data >= sectors) return false;
 
     // Cluster count determines the FAT variant; the textual filesystem label is not authoritative.
     const ULONGLONG count = (sectors - data) / boot.sectorsPerCluster;
-    const DWORD bits = count < Fat12ClusterLimit ? 12 : count < Fat16ClusterLimit ? 16 : 32;
-    if (count == 0 || count > Fat32ReservedCluster - FatFirstDataCluster ||
-        ((count + FatFirstDataCluster) * bits + 7) / 8 > fatSectors * boot.sectorSize) return false;
+    const DWORD bits = count < 4085 ? 12 : count < 65525 ? 16 : 32;
+    if (count == 0 || count > 0x0fffffee ||
+        ((count + 2) * bits + 7) / 8 > fatSectors * boot.sectorSize) return false;
     if (bits == 32 ? (boot.fatSectors16 != 0 || boot.rootEntries != 0 || boot.sectors16 != 0 ||
-        extended.version != 0 || (extended.flags & ~Fat32ValidFlags) != 0 ||
-        extended.rootCluster < FatFirstDataCluster || extended.rootCluster > count + 1) :
+        extended.version != 0 || (extended.flags & 0xff70) != 0 ||
+        extended.rootCluster < 2 || extended.rootCluster > count + 1) :
         (boot.fatSectors16 == 0 || boot.rootEntries == 0)) return false;
-    const bool mirrored = bits != 32 || (extended.flags & Fat32MirroringDisabled) == 0;
-    const DWORD active = mirrored ? 0 : extended.flags & Fat32ActiveFatMask;
+    const bool mirrored = bits != 32 || (extended.flags & 0x80) == 0;
+    const DWORD active = mirrored ? 0 : extended.flags & 15;
     if (active >= boot.fatCount) return false;
     geometry = { bits, boot.sectorSize, DWORD(boot.sectorSize) * boot.sectorsPerCluster,
         static_cast<DWORD>(count), boot.fatCount, active, mirrored, boot.rootEntries,
@@ -161,31 +111,29 @@ bool FatRecovery::ParseBoot(const std::span<const BYTE> bytes,
 
 std::wstring FatRecovery::LongName(const std::span<const BYTE> bytes)
 {
-    if (bytes.size() < 2 * FatEntryBytes || bytes.size() > (FatMaxLongNameEntries + 1) * FatEntryBytes ||
-        bytes.size() % FatEntryBytes != 0) return {};
-    auto entry = Read<FatDirectoryEntry>(bytes, bytes.size() - FatEntryBytes);
-    const bool deleted = entry.name[0] == FatDeletedEntry;
+    if (bytes.size() < 64 || bytes.size() > 21 * 32 || bytes.size() % 32 != 0) return {};
+    auto entry = Read<FatDirectoryEntry>(bytes, bytes.size() - 32);
+    const bool deleted = entry.name[0] == 0xe5;
     const auto first = Read<FatLongEntry>(bytes, 0);
 
     // Deletion overwrites ordinals and the short name's first byte; checksum reversal recovers that byte.
     if (deleted)
     {
         BYTE value = first.checksum;
-        for (size_t i = std::size(entry.name) - 1; i != 0; --i)
-            value = std::rotl(static_cast<BYTE>(value - entry.name[i]), 1);
-        if ((value < FirstPrintableCharacter && value != FatEscapedInitial) ||
-            value == FatDeletedEntry || value == ' ' || value == '.') return {};
+        for (size_t i = 10; i != 0; --i) value = std::rotl(static_cast<BYTE>(value - entry.name[i]), 1);
+        if (value < 32 && value != 5) return {};
+        if (value == 0xe5 || value == ' ' || value == '.') return {};
         entry.name[0] = value;
     }
     BYTE checksum = 0;
     for (const BYTE c : entry.name) checksum = static_cast<BYTE>(std::rotr(checksum, 1) + c);
     std::wstring name;
-    const size_t count = bytes.size() / FatEntryBytes - 1;
+    const size_t count = bytes.size() / 32 - 1;
     for (size_t ordinal = 1; ordinal <= count; ++ordinal)
     {
-        const auto part = Read<FatLongEntry>(bytes, (count - ordinal) * FatEntryBytes);
-        const size_t expected = deleted ? FatDeletedEntry : ordinal | (ordinal == count ? FatLastNameFragment : 0);
-        if (part.ordinal != expected || part.attributes != FatLongNameAttributes || part.type != 0 ||
+        const auto part = Read<FatLongEntry>(bytes, (count - ordinal) * 32);
+        const size_t expected = deleted ? 0xe5 : ordinal | (ordinal == count ? 0x40 : 0);
+        if (part.ordinal != expected || part.attributes != 0x0f || part.type != 0 ||
             part.cluster != 0 || part.checksum != checksum) return {};
         name.append(part.name1, std::size(part.name1));
         name.append(part.name2, std::size(part.name2));
@@ -196,22 +144,18 @@ std::wstring FatRecovery::LongName(const std::span<const BYTE> bytes)
     const auto end = name.find(L'\0');
     if (end != std::wstring::npos)
     {
-        if (end < (count - 1) * FatLongNameCharacters || std::ranges::any_of(name.substr(end + 1),
-            [](const wchar_t c)
-        {
-            // Require padding after the long filename's null terminator.
-            return c != FatNamePadding;
-        })) return {};
+        if (end < (count - 1) * 13 || std::ranges::any_of(name.substr(end + 1),
+            [](const wchar_t c) { return c != 0xffff; })) return {};
         name.resize(end);
     }
-    if (name.empty() || name.size() > MaxFileNameLength || name == L"." || name == L"..") return {};
+    if (name.empty() || name.size() > 255 || name == L"." || name == L"..") return {};
     for (size_t i = 0; i < name.size(); ++i)
     {
         const wchar_t c = name[i];
-        if (c < FirstPrintableCharacter || c == FatNamePadding || std::wstring_view(L"<>:\"/\\|?*").contains(c) ||
-            IS_LOW_SURROGATE(c)) return {};
-        if (!IS_HIGH_SURROGATE(c)) continue;
-        if (++i == name.size() || !IS_LOW_SURROGATE(name[i])) return {};
+        if (c < 32 || c == 0xffff || std::wstring_view(L"<>:\"/\\|?*").contains(c) ||
+            (c >= 0xdc00 && c <= 0xdfff)) return {};
+        if (c < 0xd800 || c > 0xdbff) continue;
+        if (++i == name.size() || name[i] < 0xdc00 || name[i] > 0xdfff) return {};
     }
     return name;
 }
@@ -219,22 +163,19 @@ std::wstring FatRecovery::LongName(const std::span<const BYTE> bytes)
 bool FatRecovery::ParseEntry(const std::span<const BYTE> bytes, const Geometry& geometry, Record& record)
 {
     record = {};
-    if (bytes.size() < FatEntryBytes || bytes.size() > (FatMaxLongNameEntries + 1) * FatEntryBytes ||
-        bytes.size() % FatEntryBytes != 0) return false;
-    auto entry = Read<FatDirectoryEntry>(bytes, bytes.size() - FatEntryBytes);
-    if (entry.name[0] == 0 || entry.name[0] == ' ' ||
-        (entry.attributes & (FatReservedAttributes | FatVolumeLabel)) != 0 ||
-        (entry.lowercase & ~(FatLowercaseBase | FatLowercaseExtension)) != 0 || geometry.clusterSize == 0) return false;
-    record.inUse = entry.name[0] != FatDeletedEntry;
+    if (bytes.size() < 32 || bytes.size() > 21 * 32 || bytes.size() % 32 != 0) return false;
+    auto entry = Read<FatDirectoryEntry>(bytes, bytes.size() - 32);
+    if (entry.name[0] == 0 || entry.name[0] == ' ' || (entry.attributes & 0xc8) != 0 ||
+        (entry.lowercase & ~0x18) != 0 || geometry.clusterSize == 0) return false;
+    record.inUse = entry.name[0] != 0xe5;
     record.directory = (entry.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     if (entry.name[0] == '.') return false;
 
     // Short names use the OEM code page. An underscore represents an erased initial character.
     if (!record.inUse) entry.name[0] = '_';
-    else if (entry.name[0] == FatEscapedInitial) entry.name[0] = FatDeletedEntry;
+    else if (entry.name[0] == 5) entry.name[0] = 0xe5;
     const auto decode = [](const BYTE* data, size_t size, const bool lowercase)
     {
-        // Decode the space-padded OEM name and apply its lowercase flag.
         while (size != 0 && data[size - 1] == ' ') --size;
         std::wstring name(size, L'\0');
         const int length = MultiByteToWideChar(CP_OEMCP, MB_ERR_INVALID_CHARS,
@@ -242,10 +183,7 @@ bool FatRecovery::ParseEntry(const std::span<const BYTE> bytes, const Geometry& 
         if (size != 0 && length == 0) return std::wstring{};
         name.resize(length);
         if (std::ranges::any_of(name, [](const wchar_t c)
-        {
-            // Reject characters forbidden in a FAT short name.
-            return c < FirstPrintableCharacter || std::wstring_view(L"\"*+,./:;<=>?[\\]|").contains(c);
-        })) return std::wstring{};
+        { return c < 32 || std::wstring_view(L"\"*+,./:;<=>?[\\]|").contains(c); })) return std::wstring{};
         if (lowercase && !name.empty()) CharLowerBuffW(name.data(), static_cast<DWORD>(name.size()));
         return name;
     };
@@ -253,26 +191,24 @@ bool FatRecovery::ParseEntry(const std::span<const BYTE> bytes, const Geometry& 
     const bool longName = !record.name.empty();
     if (!longName)
     {
-        record.name = decode(entry.name, FatShortBaseLength, (entry.lowercase & FatLowercaseBase) != 0);
-        const auto extension = decode(entry.name + FatShortBaseLength, FatShortExtensionLength,
-            (entry.lowercase & FatLowercaseExtension) != 0);
-        if (record.name.empty() || (entry.name[FatShortBaseLength] != ' ' && extension.empty())) return false;
+        record.name = decode(entry.name, 8, (entry.lowercase & 8) != 0);
+        const auto extension = decode(entry.name + 8, 3, (entry.lowercase & 16) != 0);
+        if (record.name.empty() || (entry.name[8] != ' ' && extension.empty())) return false;
         if (!extension.empty()) record.name += L'.' + extension;
     }
     const DWORD first = entry.clusterLow | (geometry.bits == 32 ? DWORD(entry.clusterHigh) << 16 : 0);
     const ULONGLONG count = (ULONGLONG(entry.size) + geometry.clusterSize - 1) / geometry.clusterSize;
-    if ((record.directory && (entry.size != 0 || first < FatFirstDataCluster)) ||
-        (!record.directory && ((count == 0 && first != 0) || (count != 0 && first < FatFirstDataCluster))) ||
+    if ((record.directory && (entry.size != 0 || first < 2)) ||
+        (!record.directory && ((count == 0 && first != 0) || (count != 0 && first < 2))) ||
         first > geometry.clusterCount + 1 ||
-        (!record.inUse && count > ULONGLONG(geometry.clusterCount) + FatFirstDataCluster - first)) return false;
+        (!record.inUse && count > ULONGLONG(geometry.clusterCount) + 2 - first)) return false;
 
     const auto timestamp = [](const WORD date, const WORD time, const BYTE tenths)
     {
-        // Apply the creation-time increment before converting the local timestamp to UTC.
         FILETIME local{}, utc{};
-        if (tenths > MaxFatTimestampIncrement || !DosDateTimeToFileTime(date, time, &local)) return utc;
+        if (tenths > 199 || !DosDateTimeToFileTime(date, time, &local)) return utc;
         ULARGE_INTEGER ticks{ .LowPart = local.dwLowDateTime, .HighPart = local.dwHighDateTime };
-        ticks.QuadPart += ULONGLONG(tenths) * FileTimeTicksPer10Milliseconds;
+        ticks.QuadPart += ULONGLONG(tenths) * 100000;
         local = { ticks.LowPart, ticks.HighPart };
         return LocalFileTimeToFileTime(&local, &utc) ? utc : FILETIME{};
     };
@@ -280,27 +216,24 @@ bool FatRecovery::ParseEntry(const std::span<const BYTE> bytes, const Geometry& 
     record.modified = timestamp(entry.modifiedDate, entry.modifiedTime, 0);
     record.data.size = record.data.initialized = entry.size;
     record.data.nonresident = count != 0;
-    if (count != 0 || record.directory) record.data.runs.push_back({ 0, LONGLONG(first) - FatFirstDataCluster, count });
-
-    // Deletion erases the chain, so clusters after the first are only assumed to follow it.
+    if (count != 0 || record.directory) record.data.runs.push_back({ 0, LONGLONG(first) - 2, count });
+    // A deleted FAT chain preserves the first cluster but not later links.
     record.confidence = count == 0 ? Confidence::High : count == 1 ? Confidence::Medium : Confidence::Low;
-    const auto snapshot = longName ? bytes : bytes.last(FatEntryBytes);
+    const auto snapshot = longName ? bytes : bytes.last(32);
     record.snapshot.assign(snapshot.begin(), snapshot.end());
     return true;
 }
 
 FatRecovery::FatRecovery(const std::wstring& volumeName, Progress* progress) : RecoveryShared(volumeName)
 {
-    // Read the boot parameters before preparing caches for the active or mirrored FATs.
     if (progress) progress->Check();
     GET_LENGTH_INFORMATION length{};
     DWORD returned = 0;
     if (!DeviceIoControl(m_volume, IOCTL_DISK_GET_LENGTH_INFO, nullptr, 0, &length, sizeof(length),
         &returned, nullptr)) throw Failure{ {}, GetLastError() };
-    if (returned < sizeof(length) || length.Length.QuadPart < InitialSectorAlignment)
-        throw Failure{ {}, ERROR_INVALID_DATA };
+    if (returned < sizeof(length) || length.Length.QuadPart < 4096) throw Failure{ {}, ERROR_INVALID_DATA };
     m_length = static_cast<ULONGLONG>(length.Length.QuadPart);
-    ReadVolume(0, m_boot, m_length, InitialSectorAlignment);
+    ReadVolume(0, m_boot, m_length, 4096);
     if (!ParseBoot(m_boot, m_length, m_geometry)) throw Failure{ {}, ERROR_INVALID_DATA };
     m_fatPages.resize(m_geometry.mirrored ? m_geometry.fatCount : 1);
     if (progress) progress->Check();
@@ -308,23 +241,21 @@ FatRecovery::FatRecovery(const std::wstring& volumeName, Progress* progress) : R
 
 void FatRecovery::ReadAt(const ULONGLONG offset, const std::span<BYTE> bytes)
 {
-    // Limit each read before applying the FAT volume's bounds and sector alignment.
-    if (bytes.size() > CopyBufferBytes) throw Failure{ {}, ERROR_INVALID_DATA };
+    if (bytes.size() > ReadSize) throw Failure{ {}, ERROR_INVALID_DATA };
     ReadVolume(offset, bytes, m_geometry.volumeSize, m_geometry.sectorSize);
 }
 
 ULONGLONG FatRecovery::ClusterOffset(const DWORD cluster) const
 {
-    // Convert FAT data-cluster numbers to validated byte offsets.
-    if (cluster < FatFirstDataCluster || cluster > m_geometry.clusterCount + 1) throw Failure{ {}, ERROR_INVALID_DATA };
-    return m_geometry.dataOffset + ULONGLONG(cluster - FatFirstDataCluster) * m_geometry.clusterSize;
+    if (cluster < 2 || cluster > m_geometry.clusterCount + 1) throw Failure{ {}, ERROR_INVALID_DATA };
+    return m_geometry.dataOffset + ULONGLONG(cluster - 2) * m_geometry.clusterSize;
 }
 
 DWORD FatRecovery::FatValue(const DWORD cluster)
 {
     ClusterOffset(cluster);
     const ULONGLONG offset = ULONGLONG(cluster) * m_geometry.bits / 8;
-    const ULONGLONG pageOffset = offset & ~ULONGLONG(CachePageBytes - 1);
+    const ULONGLONG pageOffset = offset & ~ULONGLONG(65535);
     DWORD value = 0;
     for (size_t i = 0; i < m_fatPages.size(); ++i)
     {
@@ -332,16 +263,16 @@ DWORD FatRecovery::FatValue(const DWORD cluster)
         if (page.offset != pageOffset)
         {
             // Include overlapping bytes so a packed FAT12 entry may straddle the page boundary.
-            page.bytes.resize(static_cast<size_t>(std::min<ULONGLONG>(CachePageBytes + sizeof(DWORD),
+            page.bytes.resize(static_cast<size_t>(std::min<ULONGLONG>(65536 + 4,
                 m_geometry.fatSize - pageOffset)));
             const auto copy = m_geometry.mirrored ? i : m_geometry.activeFat;
             ReadAt(m_geometry.fatOffset + copy * m_geometry.fatSize + pageOffset, page.bytes);
             page.offset = pageOffset;
         }
         const auto within = static_cast<size_t>(offset - pageOffset);
-        DWORD current = m_geometry.bits == 32 ? Read<DWORD>(page.bytes, within) & Fat32ClusterMask :
+        DWORD current = m_geometry.bits == 32 ? Read<DWORD>(page.bytes, within) & 0x0fffffff :
             Read<WORD>(page.bytes, within);
-        if (m_geometry.bits == 12) current = (current >> ((cluster & 1) * 4)) & Fat12ClusterMask;
+        if (m_geometry.bits == 12) current = (current >> ((cluster & 1) * 4)) & 0xfff;
         if (i != 0 && current != value) throw Failure{ {}, ERROR_INVALID_DATA };
         value = current;
     }
@@ -350,11 +281,9 @@ DWORD FatRecovery::FatValue(const DWORD cluster)
 
 std::vector<DWORD> FatRecovery::Chain(const DWORD first, Progress& progress)
 {
-    // Follow FAT links to their end marker, rejecting loops and invalid clusters.
     std::vector<DWORD> clusters;
     std::unordered_set<DWORD> seen;
-    const DWORD reserved = m_geometry.bits == 12 ? Fat12ReservedCluster :
-        m_geometry.bits == 16 ? Fat16ReservedCluster : Fat32ReservedCluster;
+    const DWORD reserved = m_geometry.bits == 12 ? 0xff0 : m_geometry.bits == 16 ? 0xfff0 : 0x0ffffff0;
     for (DWORD cluster = first;;)
     {
         progress.Check();
@@ -362,17 +291,16 @@ std::vector<DWORD> FatRecovery::Chain(const DWORD first, Progress& progress)
         if (!seen.insert(cluster).second) throw Failure{ {}, ERROR_INVALID_DATA };
         clusters.push_back(cluster);
         cluster = FatValue(cluster);
-        if (cluster >= reserved + FatEndOfChainOffset) return clusters;
-        if (cluster < FatFirstDataCluster || cluster >= reserved) throw Failure{ {}, ERROR_INVALID_DATA };
+        if (cluster >= reserved + 8) return clusters;
+        if (cluster < 2 || cluster >= reserved) throw Failure{ {}, ERROR_INVALID_DATA };
     }
 }
 
 void FatRecovery::VisitEntries(const DWORD first, const std::vector<DWORD>& clusters, Progress& progress,
     const std::function<bool(std::span<const BYTE>, ULONGLONG)>& visit)
 {
-    // Enumerate fixed root entries or directory clusters until an end marker or callback stop.
-    const ULONGLONG size = first == 0 ? ULONGLONG(m_geometry.rootEntries) * FatEntryBytes : m_geometry.clusterSize;
-    std::vector<BYTE> bytes(static_cast<size_t>(std::min<ULONGLONG>(CachePageBytes, size)));
+    const ULONGLONG size = first == 0 ? ULONGLONG(m_geometry.rootEntries) * 32 : m_geometry.clusterSize;
+    std::vector<BYTE> bytes(static_cast<size_t>(std::min<ULONGLONG>(65536, size)));
     const size_t regions = first == 0 ? 1 : clusters.size();
     for (size_t i = 0; i < regions; ++i)
     {
@@ -382,8 +310,8 @@ void FatRecovery::VisitEntries(const DWORD first, const std::vector<DWORD>& clus
             progress.Check();
             const auto take = static_cast<size_t>(std::min<ULONGLONG>(bytes.size(), size - offset));
             ReadAt(start + offset, std::span<BYTE>(bytes).first(take));
-            for (size_t within = 0; within < take; within += FatEntryBytes)
-                if (bytes[within] == 0 || !visit(std::span<const BYTE>(bytes).subspan(within, FatEntryBytes),
+            for (size_t within = 0; within < take; within += 32)
+                if (bytes[within] == 0 || !visit(std::span<const BYTE>(bytes).subspan(within, 32),
                     start + offset + within)) return;
             offset += take;
         }
@@ -392,10 +320,8 @@ void FatRecovery::VisitEntries(const DWORD first, const std::vector<DWORD>& clus
 
 bool FatRecovery::ClustersFree(const DWORD first, const ULONGLONG count, Progress& progress, const bool fresh)
 {
-    // Require every candidate cluster to remain free, refreshing the FAT cache when requested.
     ClusterOffset(first);
-    if (count > ULONGLONG(m_geometry.clusterCount) + FatFirstDataCluster - first)
-        throw Failure{ {}, ERROR_INVALID_DATA };
+    if (count > ULONGLONG(m_geometry.clusterCount) + 2 - first) throw Failure{ {}, ERROR_INVALID_DATA };
     if (fresh) for (auto& page : m_fatPages) page.offset = ULLONG_MAX;
     for (ULONGLONG i = 0; i < count; ++i)
     {
@@ -424,28 +350,20 @@ void FatRecovery::Scan(Progress& progress, ScanResult& result,
         try
         {
             auto clusters = directory.first == 0 ? std::vector<DWORD>{} : Chain(directory.first, progress);
-            if (std::ranges::any_of(clusters, [&](DWORD cluster)
-            {
-                // Reject directories whose clusters were already visited.
-                return visited.contains(cluster);
-            }))
+            if (std::ranges::any_of(clusters, [&](DWORD cluster) { return visited.contains(cluster); }))
                 throw Failure{ {}, ERROR_INVALID_DATA };
             visited.insert(clusters.begin(), clusters.end());
             m_directories.emplace(directory.first, clusters);
             std::vector<BYTE> entries;
             std::vector<ULONGLONG> offsets;
-
-            // Collect name fragments and their physical offsets before parsing the short entry.
             VisitEntries(directory.first, clusters, progress, [&](const std::span<const BYTE> entry,
                 const ULONGLONG offset)
             {
-                const auto directoryEntry = Read<FatDirectoryEntry>(entry, 0);
-                if (directoryEntry.attributes == FatLongNameAttributes)
+                if (entry[11] == 0x0f)
                 {
-                    if (entries.size() == FatMaxLongNameEntries * FatEntryBytes || (!entries.empty() &&
-                        ((entry.front() == FatDeletedEntry) != (entries.front() == FatDeletedEntry) ||
-                        entry[offsetof(FatLongEntry, checksum)] != entries[offsetof(FatLongEntry, checksum)] ||
-                        (entry.front() != FatDeletedEntry && (entry.front() & FatLastNameFragment) != 0))))
+                    if (entries.size() == 20 * 32 || (!entries.empty() &&
+                        ((entry[0] == 0xe5) != (entries[0] == 0xe5) || entry[13] != entries[13] ||
+                        (entry[0] != 0xe5 && (entry[0] & 0x40) != 0))))
                     { entries.clear(); offsets.clear(); }
                     entries.insert(entries.end(), entry.begin(), entry.end());
                     offsets.push_back(offset);
@@ -455,30 +373,27 @@ void FatRecovery::Scan(Progress& progress, ScanResult& result,
                 offsets.push_back(offset);
                 Record record;
                 const bool valid = ParseEntry(entries, m_geometry, record);
-                if (record.snapshot.size() == FatEntryBytes) offsets.assign(1, offset);
+                if (record.snapshot.size() == 32) offsets.assign(1, offset);
                 record.entryOffsets = std::move(offsets);
                 entries.clear();
                 offsets.clear();
                 if (!valid)
                 {
-                    if ((directoryEntry.attributes & FatVolumeLabel) == 0 && entry.front() != '.')
-                        ++result.invalidRecords;
+                    if ((entry[11] & 8) == 0 && entry[0] != '.') ++result.invalidRecords;
                     return true;
                 }
                 record.number = offset;
                 record.parent = directory.first;
                 record.path = directory.path + record.name;
                 if (record.directory && record.inUse)
-                    pending.push_back({ static_cast<DWORD>(record.data.runs.front().lcn + FatFirstDataCluster),
-                        record.path + L"\\" });
+                    pending.push_back({ static_cast<DWORD>(record.data.runs.front().lcn + 2), record.path + L"\\" });
                 if (record.inUse || record.directory) return true;
 
-                // FAT deletion erases the chain; offer an assumed extent only while all of it remains free.
+                // FAT deletion erases the chain: larger candidates explicitly assume consecutive free clusters.
                 try
                 {
                     for (const auto& run : record.data.runs)
-                        if (!ClustersFree(static_cast<DWORD>(run.lcn + FatFirstDataCluster), run.count, progress))
-                            return true;
+                        if (!ClustersFree(static_cast<DWORD>(run.lcn + 2), run.count, progress)) return true;
                 }
                 catch (const Failure& failure)
                 {
@@ -502,7 +417,6 @@ void FatRecovery::Scan(Progress& progress, ScanResult& result,
     std::vector<std::pair<size_t, std::wstring>> normalized;
     const SmartPointer restoreNames([&](ScanResult* scan)
     {
-        // Restore erased initials for paths that Recycle Bin metadata did not resolve.
         for (const auto& [index, path] : normalized)
         {
             auto& record = scan->records[index];
@@ -515,8 +429,8 @@ void FatRecovery::Scan(Progress& progress, ScanResult& result,
     {
         auto& record = result.records[i];
         constexpr std::wstring_view root = L"\\$Recycle.Bin\\";
-        if (record.snapshot.size() != FatEntryBytes || record.name.size() < RecycleNameStemLength ||
-            record.name[0] != L'_' || (towupper(record.name[1]) != L'I' && towupper(record.name[1]) != L'R') ||
+        if (record.snapshot.size() != 32 || record.name.size() < 8 || record.name[0] != L'_' ||
+            (towupper(record.name[1]) != L'I' && towupper(record.name[1]) != L'R') ||
             record.path.size() < root.size() || _wcsnicmp(record.path.c_str(), root.data(), root.size()) != 0)
             continue;
         auto path = record.path;
@@ -529,11 +443,10 @@ void FatRecovery::Scan(Progress& progress, ScanResult& result,
     // Read $I metadata only when all bytes fit in its known first cluster.
     ResolveRecyclePaths(progress, result, [&](const Record& record, const std::span<BYTE> bytes)
     {
-        // Validate the companion before and after reading its known first cluster.
         if (record.data.runs.size() != 1 || record.data.runs.front().count != 1)
             throw Failure{ {}, ERROR_INVALID_DATA };
         Validate(record, progress);
-        ReadAt(ClusterOffset(static_cast<DWORD>(record.data.runs.front().lcn + FatFirstDataCluster)), bytes);
+        ReadAt(ClusterOffset(static_cast<DWORD>(record.data.runs.front().lcn + 2)), bytes);
         Validate(record, progress);
     });
 }
@@ -542,18 +455,14 @@ void FatRecovery::Validate(const Record& record, Progress& progress)
 {
     progress.Check();
     for (auto& page : m_fatPages) page.offset = ULLONG_MAX;
-    std::array<BYTE, BootSectorBytes> boot{};
+    std::array<BYTE, 512> boot{};
     ReadAt(0, boot);
-
     // Windows may change the extended BPB's dirty-state byte while the volume stays mounted.
-    const size_t state = sizeof(FatBootHeader) + (m_geometry.bits == 32 ? sizeof(Fat32Extension) : 0) +
-        offsetof(FatVolumeExtension, state);
+    const size_t state = m_geometry.bits == 32 ? 65 : 37;
     boot[state] = m_boot[state];
     if (boot != m_boot || record.inUse || record.directory || !record.supported || !record.data.supported ||
-        record.parent > MAXDWORD || record.snapshot.empty() ||
-        record.snapshot.size() > (FatMaxLongNameEntries + 1) * FatEntryBytes ||
-        record.snapshot.size() % FatEntryBytes != 0 ||
-        record.entryOffsets.size() != record.snapshot.size() / FatEntryBytes ||
+        record.parent > MAXDWORD || record.snapshot.empty() || record.snapshot.size() > 21 * 32 ||
+        record.snapshot.size() % 32 != 0 || record.entryOffsets.size() != record.snapshot.size() / 32 ||
         record.entryOffsets.back() != record.number) throw Failure{ L"IDS_RECOVERY_CHANGED" };
 
     // Verify the containing directory's allocation and every saved name fragment before copying data.
@@ -574,11 +483,11 @@ void FatRecovery::Validate(const Record& record, Progress& progress)
     {
         const auto offset = record.entryOffsets[i];
         const bool belongs = record.parent == 0 ? offset >= m_geometry.rootOffset &&
-            offset - m_geometry.rootOffset < ULONGLONG(m_geometry.rootEntries) * FatEntryBytes :
-            offset >= m_geometry.dataOffset && std::ranges::contains(directory->second,
-                (offset - m_geometry.dataOffset) / m_geometry.clusterSize + FatFirstDataCluster);
-        if (offset % FatEntryBytes != 0 || !belongs) throw Failure{ L"IDS_RECOVERY_CHANGED" };
-        ReadAt(offset, std::span<BYTE>(entries).subspan(i * FatEntryBytes, FatEntryBytes));
+            offset - m_geometry.rootOffset < ULONGLONG(m_geometry.rootEntries) * 32 :
+            offset >= m_geometry.dataOffset && std::ranges::find(directory->second,
+                (offset - m_geometry.dataOffset) / m_geometry.clusterSize + 2) != directory->second.end();
+        if (offset % 32 != 0 || !belongs) throw Failure{ L"IDS_RECOVERY_CHANGED" };
+        ReadAt(offset, std::span<BYTE>(entries).subspan(i * 32, 32));
     }
     Record current;
     if (entries != record.snapshot || !ParseEntry(entries, m_geometry, current) ||
@@ -586,23 +495,34 @@ void FatRecovery::Validate(const Record& record, Progress& progress)
         current.data.initialized != record.data.initialized || current.data.runs != record.data.runs)
         throw Failure{ L"IDS_RECOVERY_CHANGED" };
     for (const auto& run : current.data.runs)
-        if (!ClustersFree(static_cast<DWORD>(run.lcn + FatFirstDataCluster), run.count, progress))
+        if (!ClustersFree(static_cast<DWORD>(run.lcn + 2), run.count, progress))
             throw Failure{ L"IDS_RECOVERY_CHANGED" };
 }
 
 std::wstring FatRecovery::RecoverFile(const Record& record,
     const std::wstring& canonicalDestination, Progress& progress)
 {
-    return CopyContiguousFile(record, canonicalDestination, progress, [&] { Validate(record, progress); },
-    [&](const ULONGLONG position, const std::span<BYTE> bytes)
+    Validate(record, progress);
+    OutputFile output(canonicalDestination, record);
+    std::vector<BYTE> bytes(static_cast<size_t>(std::min<ULONGLONG>(ReadSize, record.data.size)));
+    for (ULONGLONG position = 0; position < record.data.size;)
     {
-        // Refresh allocation state on both sides of the source read to detect concurrent reuse.
-        const auto start = static_cast<DWORD>(record.data.runs.front().lcn + FatFirstDataCluster);
-        const auto first = static_cast<DWORD>(start + position / m_geometry.clusterSize);
-        const ULONGLONG count = (position % m_geometry.clusterSize + bytes.size() + m_geometry.clusterSize - 1) /
+        progress.Check();
+        const auto take = static_cast<size_t>(std::min<ULONGLONG>(bytes.size(), record.data.size - position));
+        const DWORD first = static_cast<DWORD>(record.data.runs.front().lcn + 2 + position / m_geometry.clusterSize);
+        const ULONGLONG count = (position % m_geometry.clusterSize + take + m_geometry.clusterSize - 1) /
             m_geometry.clusterSize;
         if (!ClustersFree(first, count, progress, true)) throw Failure{ L"IDS_RECOVERY_CHANGED" };
-        ReadAt(ClusterOffset(start) + position, bytes);
+        ReadAt(ClusterOffset(static_cast<DWORD>(record.data.runs.front().lcn + 2)) + position,
+            std::span<BYTE>(bytes).first(take));
         if (!ClustersFree(first, count, progress, true)) throw Failure{ L"IDS_RECOVERY_CHANGED" };
-    });
+        output.Write(std::span<const BYTE>(bytes).first(take), progress);
+        position += take;
+    }
+
+    // Recheck directory entries and allocation on both sides of the final flush.
+    output.Commit([&] { Validate(record, progress); },
+        record.created.dwHighDateTime != 0 ? &record.created : nullptr,
+        record.modified.dwHighDateTime != 0 ? &record.modified : nullptr);
+    return output.Path();
 }

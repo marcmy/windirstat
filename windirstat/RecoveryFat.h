@@ -16,7 +16,7 @@ public:
         const std::function<void(const Record&)>& discovered = {}) override;
 
 private:
-    static constexpr size_t BootSectorBytes = 512;
+    static constexpr DWORD ReadSize = 1024 * 1024;
 
     // Offsets and sizes are bytes; FAT cluster numbers begin at two.
     struct Geometry
@@ -50,7 +50,7 @@ private:
 
     Geometry m_geometry;
     ULONGLONG m_length = 0;
-    std::array<BYTE, BootSectorBytes> m_boot{};
+    std::array<BYTE, 512> m_boot{};
     std::vector<FatPage> m_fatPages;
     std::unordered_map<DWORD, std::vector<DWORD>> m_directories;
 

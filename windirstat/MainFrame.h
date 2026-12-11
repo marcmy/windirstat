@@ -288,6 +288,8 @@ protected:
     void OnViewGroupUnregisteredTypes() const;
     void OnViewTreeMapOverlay(UINT commandId) const;
     void OnUpdateViewTreeMapOverlay(CCmdUI* pCmdUI) const;
+    void OnViewShowFolderSizesOnTreeMap() const;
+    void OnUpdateViewShowFolderSizesOnTreeMap(CCmdUI* pCmdUI) const;
     void OnViewAllFiles() const { GetFileTabbedView()->SetActiveTab(FileTab::Tree); }
     void OnViewLargestFiles() const { GetFileTabbedView()->SetActiveTab(FileTab::Largest); }
     void OnViewDuplicateFiles() const { GetFileTabbedView()->SetActiveTab(FileTab::Duplicates); }
@@ -415,6 +417,8 @@ inline std::span<const RouteEntry> CMainFrame::Routes()
         Route::Update<&OnUpdateViewAbsolutePercentages>(ID_VIEW_ABSOLUTE_PERCENTAGES),
         Route::Command<&OnViewTreeMapOverlay>(ID_TREEMAP_SHOW_EXTENSIONS, ID_TREEMAP_SHOW_FOLDER_FRAMES),
         Route::Update<&OnUpdateViewTreeMapOverlay>(ID_TREEMAP_SHOW_EXTENSIONS, ID_TREEMAP_SHOW_FOLDER_FRAMES),
+        Route::Command<&OnViewShowFolderSizesOnTreeMap>(ID_TREEMAP_SHOW_FOLDER_SIZES),
+        Route::Update<&OnUpdateViewShowFolderSizesOnTreeMap>(ID_TREEMAP_SHOW_FOLDER_SIZES),
         Route::Update<&OnUpdateViewShowWatcher>(ID_TOOLS_WATCHER),
         Route::Window<&OnClose>(WM_CLOSE),
         Route::Window<&OnEndSession>(WM_ENDSESSION),

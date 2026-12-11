@@ -60,10 +60,12 @@ private:
     void Initialize(Progress* progress);
     DWORD NextCluster(DWORD cluster);
     ULONGLONG ClusterOffset(DWORD cluster) const;
-    std::vector<DWORD> Chain(DWORD first, ULONGLONG length, bool contiguous, Progress& progress);
+    std::vector<DWORD> Chain(DWORD first, ULONGLONG length, bool contiguous,
+        Progress& progress);
     void VisitEntries(const std::vector<DWORD>& clusters, Progress& progress,
         const std::function<bool(std::span<const BYTE>, ULONGLONG)>& visit);
     void ReadBitmap(ULONGLONG offset, std::span<BYTE> bytes);
-    bool ClustersHaveState(DWORD first, ULONGLONG count, bool allocated, Progress& progress, bool fresh = false);
+    bool ClustersHaveState(DWORD first, ULONGLONG count, bool allocated,
+        Progress& progress, bool fresh = false);
     void Validate(const Record& record, Progress& progress);
 };

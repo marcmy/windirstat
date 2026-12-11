@@ -379,8 +379,6 @@ std::vector<NtfsRecovery::Run> NtfsRecovery::GetMftRuns() const
         if (!done && GetLastError() != ERROR_MORE_DATA) throw Failure{ {}, GetLastError() };
         if (returned > buffer.size()) throw Failure{ {}, ERROR_INVALID_DATA };
         const auto data = std::span<const BYTE>(buffer).first(returned);
-
-        // Validate each returned extent before appending its physical clusters to the MFT mapping.
         const auto mapping = Read<RETRIEVAL_POINTERS_BUFFER>(data, 0);
         auto vcn = mapping.StartingVcn.QuadPart;
         if (vcn != input.StartingVcn.QuadPart || mapping.ExtentCount == 0 ||
@@ -515,7 +513,6 @@ void NtfsRecovery::Scan(Progress& progress, ScanResult& result,
     const std::function<void(const Record&)>& discovered)
 {
     result = {};
-
     // Scan assessments may use a bounded cache; every recovery allocation check reads a fresh bitmap.
     std::vector<BYTE> bitmap;
     struct Parent { ULONGLONG parent; USHORT sequence; std::wstring name; };
@@ -596,13 +593,13 @@ void NtfsRecovery::Scan(Progress& progress, ScanResult& result,
     // Read nonresident companions after MFT enumeration because raw reads reuse the scan buffer.
     ResolveRecyclePaths(progress, result, [&](const Record& record, const std::span<BYTE> bytes)
     {
-        // Read companion runs only while their metadata and allocation remain unchanged.
         ValidateRecord(record);
         size_t position = 0;
         for (const auto& run : record.data.runs)
         {
             progress.Check();
-            if (run.lcn < 0 || !ClustersFree(run.lcn, run.count, progress)) throw Failure{ {}, ERROR_INVALID_DATA };
+            if (run.lcn < 0 || !ClustersFree(run.lcn, run.count, progress))
+                throw Failure{ {}, ERROR_INVALID_DATA };
             const auto take = static_cast<DWORD>(std::min<ULONGLONG>(bytes.size() - position,
                 run.count * m_info.BytesPerCluster));
             const auto source = ReadAt(run.lcn * ULONGLONG(m_info.BytesPerCluster), take);
@@ -636,9 +633,9 @@ std::wstring NtfsRecovery::RecoverFile(const Record& record,
     const auto& stream = record.data;
     progress.Check();
     for (const auto& run : stream.runs)
-        if (run.lcn >= 0 && !ClustersFree(run.lcn, run.count, progress)) throw Failure{ L"IDS_RECOVERY_CHANGED" };
+        if (run.lcn >= 0 && !ClustersFree(run.lcn, run.count, progress))
+            throw Failure{ L"IDS_RECOVERY_CHANGED" };
     OutputFile output(canonicalDestination, record);
-
     // Resident bytes are already captured; nonresident extents are copied in bounded chunks.
     if (!stream.nonresident) output.Write(stream.resident, progress);
     else

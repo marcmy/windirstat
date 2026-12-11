@@ -134,41 +134,34 @@ bool ExFatRecovery::ParseBootRegion(const std::span<const BYTE> bytes,
     const ULONGLONG deviceLength, Geometry& geometry)
 {
     geometry = {};
-    if (bytes.size() < sizeof(ExFatBootSector)) return false;
-    const auto boot = Read<ExFatBootSector>(bytes, 0);
-    if (!std::ranges::equal(boot.jump, ExFatBootJump) ||
-        std::memcmp(boot.fileSystemName, "EXFAT   ", sizeof(boot.fileSystemName)) != 0 ||
-        boot.sectorShift < ExFatMinSectorShift || boot.sectorShift > ExFatMaxSectorShift ||
-        boot.clusterShift > ExFatMaxClusterShift - boot.sectorShift || boot.signature != ExFatBootSignature ||
-        boot.revision != ExFatRevision || boot.fatCount != 1 || (boot.volumeFlags & ExFatActiveFat) != 0 ||
-        (boot.percentInUse > 100 && boot.percentInUse != ExFatUnknownUsage) ||
-        std::ranges::any_of(boot.mustBeZero, [](const BYTE value)
-    {
-        // Reject nonzero bytes in the boot sector's required zero-filled area.
-        return value != 0;
-    })) return false;
-    const DWORD sector = 1u << boot.sectorShift, cluster = sector << boot.clusterShift;
-    if (bytes.size() < sector * ExFatBootRegionSectors) return false;
+    if (bytes.size() < 512 || bytes[0] != 0xeb || bytes[1] != 0x76 || bytes[2] != 0x90 ||
+        std::memcmp(bytes.data() + 3, "EXFAT   ", 8) != 0 || bytes[108] < 9 || bytes[108] > 12 ||
+        bytes[109] > 25 - bytes[108] || Read<WORD>(bytes, 510) != 0xaa55 ||
+        Read<WORD>(bytes, 104) != 0x0100 || bytes[110] != 1 ||
+        (Read<WORD>(bytes, 106) & 1) != 0 || (bytes[112] > 100 && bytes[112] != 255) ||
+        std::ranges::any_of(bytes.subspan(11, 53), [](const BYTE value) { return value != 0; })) return false;
+    const DWORD sector = 1u << bytes[108], cluster = sector << bytes[109];
+    if (bytes.size() < sector * 12u) return false;
 
     // Mutable volume flags and usage percentage are excluded from the boot checksum.
     DWORD checksum = 0;
-    for (size_t i = 0; i < sector * ExFatChecksumSector; ++i)
-        if (!IsExFatMutableBootByte(i)) checksum = std::rotr(checksum, 1) + bytes[i];
-    for (size_t i = sector * ExFatChecksumSector; i < sector * ExFatBootRegionSectors; i += sizeof(DWORD))
+    for (size_t i = 0; i < sector * 11u; ++i)
+        if (i != 106 && i != 107 && i != 112) checksum = std::rotr(checksum, 1) + bytes[i];
+    for (size_t i = sector * 11u; i < sector * 12u; i += 4)
         if (Read<DWORD>(bytes, i) != checksum) return false;
-    for (size_t i = 1; i <= ExFatExtendedBootSectors; ++i)
-        if (Read<DWORD>(bytes, (i + 1) * sector - sizeof(DWORD)) != ExFatExtendedBootSignature) return false;
+    for (size_t i = 1; i <= 8; ++i)
+        if (Read<DWORD>(bytes, (i + 1) * sector - 4) != 0xaa550000) return false;
 
     // Cross-check the FAT and cluster heap against the reported device length.
-    const auto sectors = boot.volumeLength;
-    const auto fat = boot.fatOffset, fatLength = boot.fatLength;
-    const auto heap = boot.clusterHeapOffset, count = boot.clusterCount;
-    const auto root = boot.rootCluster;
-    if (deviceLength > LLONG_MAX || sectors < ExFatMinVolumeBytes / sector || sectors > deviceLength / sector ||
-        fat < 2 * ExFatBootRegionSectors || fatLength == 0 || ULONGLONG(fat) + fatLength > heap || heap >= sectors ||
-        count == 0 || count > ExFatMaxClusterCount || root < ExFatFirstDataCluster || root > ULONGLONG(count) + 1 ||
-        count != std::min<ULONGLONG>((sectors - heap) >> boot.clusterShift, ExFatMaxClusterCount) ||
-        ULONGLONG(fatLength) * sector < (ULONGLONG(count) + ExFatFirstDataCluster) * sizeof(DWORD)) return false;
+    const auto sectors = Read<ULONGLONG>(bytes, 72);
+    const auto fat = Read<DWORD>(bytes, 80), fatLength = Read<DWORD>(bytes, 84);
+    const auto heap = Read<DWORD>(bytes, 88), count = Read<DWORD>(bytes, 92);
+    const auto root = Read<DWORD>(bytes, 96);
+    if (deviceLength > LLONG_MAX || sectors < 1024 * 1024 / sector || sectors > deviceLength / sector ||
+        fat < 24 || fatLength == 0 || ULONGLONG(fat) + fatLength > heap || heap >= sectors ||
+        count == 0 || count > 0xfffffff5 || root < 2 || root > ULONGLONG(count) + 1 ||
+        count != std::min<ULONGLONG>((sectors - heap) >> bytes[109], 0xfffffff5) ||
+        ULONGLONG(fatLength) * sector < (ULONGLONG(count) + 2) * 4) return false;
     geometry = { sector, cluster, count, root, sectors * sector, ULONGLONG(fat) * sector,
         ULONGLONG(heap) * sector };
     return true;
@@ -197,38 +190,28 @@ FILETIME ExFatRecovery::Timestamp(const DWORD packed, const BYTE increment, cons
 bool ExFatRecovery::ParseEntrySet(const std::span<const BYTE> bytes, const Geometry& geometry, Record& record)
 {
     record = {};
-    if (bytes.size() < MinEntrySetSize || bytes.size() > MaxEntrySetSize ||
-        geometry.clusterSize == 0 || geometry.clusterCount == 0) return false;
-    const auto file = Read<ExFatFileEntry>(bytes, 0);
-    const auto stream = Read<ExFatStreamEntry>(bytes, EntryBytes);
-    if ((file.type & ~ExFatInUse) != ExFatFileType ||
-        bytes.size() != (size_t(file.secondaryCount) + 1) * EntryBytes) return false;
-    const BYTE inUse = file.type & ExFatInUse;
-    const BYTE nameLength = stream.nameLength, flags = stream.flags;
-    const size_t nameEnd = 2 * EntryBytes +
-        ((nameLength + ExFatNameCharacters - 1) / ExFatNameCharacters) * EntryBytes;
-    if (stream.type != (ExFatStreamType | inUse) ||
-        (flags != ExFatAllocationPossible && flags != ExFatContiguousFlags) || nameLength == 0 ||
-        bytes.size() < nameEnd || (file.attributes & ~ExFatValidAttributes) != 0) return false;
-
+    if (bytes.size() < 96 || bytes.size() > MaxEntrySetSize || geometry.clusterSize == 0 ||
+        geometry.clusterCount == 0 || (bytes[0] != 0x85 && bytes[0] != 0x05) ||
+        bytes.size() != (size_t(bytes[1]) + 1) * 32) return false;
+    const BYTE inUse = bytes[0] & 0x80;
+    const BYTE nameLength = bytes[35], flags = bytes[33];
+    const size_t nameEnd = 64 + ((nameLength + 14) / 15) * 32;
+    if (bytes[32] != (0x40 | inUse) || (flags != 1 && flags != 3) || nameLength == 0 ||
+        bytes.size() < nameEnd || (Read<WORD>(bytes, 4) & ~0x37) != 0) return false;
     // Restore deleted entries' InUse bits when checking their original set checksum.
     WORD checksum = 0;
     for (size_t i = 0; i < bytes.size(); ++i)
-        if (i < offsetof(ExFatFileEntry, checksum) || i >= offsetof(ExFatFileEntry, checksum) + sizeof(WORD))
-            checksum = static_cast<WORD>(std::rotr(checksum, 1) +
-                (i % EntryBytes == 0 ? bytes[i] | ExFatInUse : bytes[i]));
-    if (checksum != file.checksum) return false;
-    for (size_t i = 2 * EntryBytes; i < bytes.size(); i += EntryBytes)
-        if (i < nameEnd ? bytes[i] != (ExFatNameType | inUse) :
-            (bytes[i] & (ExFatInUse | ExFatSecondary | ExFatBenign)) != (ExFatSecondary | ExFatBenign | inUse))
-            return false;
+        if (i != 2 && i != 3) checksum = static_cast<WORD>(std::rotr(checksum, 1) +
+            (i % 32 == 0 ? bytes[i] | 0x80 : bytes[i]));
+    if (checksum != Read<WORD>(bytes, 2)) return false;
+    for (size_t i = 64; i < bytes.size(); i += 32)
+        if (i < nameEnd ? bytes[i] != (0x41 | inUse) : (bytes[i] & 0xe0) != (0x60 | inUse)) return false;
 
     // Filename fragments hold up to fifteen UTF-16 code units per entry.
     for (size_t i = 0; i < nameLength; ++i)
     {
-        const wchar_t c = Read<wchar_t>(bytes, 2 * EntryBytes + offsetof(ExFatNameEntry, name) +
-            (i / ExFatNameCharacters) * EntryBytes + (i % ExFatNameCharacters) * sizeof(wchar_t));
-        if (c < FirstPrintableCharacter || std::wstring_view(L"<>:\"/\\|?*").contains(c)) return false;
+        const wchar_t c = Read<wchar_t>(bytes, 66 + (i / 15) * 32 + (i % 15) * 2);
+        if (c < 32 || std::wstring_view(L"<>:\"/\\|?*").contains(c)) return false;
         record.name += c;
     }
     if (record.name == L"." || record.name == L"..") return false;
@@ -242,13 +225,13 @@ bool ExFatRecovery::ParseEntrySet(const std::span<const BYTE> bytes, const Geome
         if (++i == record.name.size() || !IS_LOW_SURROGATE(record.name[i])) return false;
     }
     record.inUse = inUse != 0;
-    record.directory = (file.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    record.directory = (Read<WORD>(bytes, 4) & FILE_ATTRIBUTE_DIRECTORY) != 0;
     record.sequence = checksum;
-    record.created = Timestamp(file.created, file.createdIncrement, file.createdUtcOffset);
-    record.modified = Timestamp(file.modified, file.modifiedIncrement, file.modifiedUtcOffset);
-    record.data.size = stream.size;
-    record.data.initialized = stream.initializedSize;
-    const DWORD first = stream.firstCluster;
+    record.created = Timestamp(Read<DWORD>(bytes, 8), bytes[20], bytes[22]);
+    record.modified = Timestamp(Read<DWORD>(bytes, 12), bytes[21], bytes[23]);
+    record.data.size = Read<ULONGLONG>(bytes, 56);
+    record.data.initialized = Read<ULONGLONG>(bytes, 40);
+    const DWORD first = Read<DWORD>(bytes, 52);
     const ULONGLONG count = (record.data.size / geometry.clusterSize) +
         (record.data.size % geometry.clusterSize != 0);
 
@@ -275,7 +258,6 @@ bool ExFatRecovery::ParseEntrySet(const std::span<const BYTE> bytes, const Geome
 
 ExFatRecovery::ExFatRecovery(const std::wstring& volumeName, Progress* const progress) : RecoveryShared(volumeName)
 {
-    // Read the device size before validating the boot region and allocation metadata.
     GET_LENGTH_INFORMATION length = {};
     DWORD returned = 0;
     if (!DeviceIoControl(m_volume, IOCTL_DISK_GET_LENGTH_INFO, nullptr, 0, &length, sizeof(length),
@@ -396,11 +378,11 @@ void ExFatRecovery::Initialize(Progress* const suppliedProgress)
         if (!m_bitmapEntry.empty() || bitmap.flags != 0) throw Failure{ {}, ERROR_INVALID_DATA };
         m_bitmapEntry.assign(entry.begin(), entry.end());
         m_bitmapEntryOffset = offset;
-        m_bitmapSize = bitmap.size;
+        m_bitmapSize = Read<ULONGLONG>(entry, 24);
         if (m_bitmapSize < (ULONGLONG(m_geometry.clusterCount) + 7) / 8 ||
             m_bitmapSize > ULONGLONG(m_geometry.clusterCount) * m_geometry.clusterSize)
             throw Failure{ {}, ERROR_INVALID_DATA };
-        m_bitmapClusters = Chain(bitmap.firstCluster, m_bitmapSize, false, progress);
+        m_bitmapClusters = Chain(Read<DWORD>(entry, 20), m_bitmapSize, false, progress);
         return true;
     });
     if (m_bitmapEntry.empty()) throw Failure{ {}, ERROR_INVALID_DATA };
@@ -542,9 +524,8 @@ void ExFatRecovery::Scan(Progress& progress, ScanResult& result,
             // Only live directories provide reliable ancestry for further traversal.
             if (record.directory && record.inUse)
             {
-                const auto stream = Read<ExFatStreamEntry>(record.snapshot, EntryBytes);
-                pending.push_back({ stream.firstCluster, record.data.size,
-                    (stream.flags & ExFatNoFatChain) != 0, record.path + L"\\" });
+                pending.push_back({ Read<DWORD>(record.snapshot, 52), record.data.size,
+                    (record.snapshot[33] & 2) != 0, record.path + L"\\" });
                 return true;
             }
             if (record.inUse || record.directory || !record.supported) return true;
@@ -561,9 +542,8 @@ void ExFatRecovery::Scan(Progress& progress, ScanResult& result,
     // Deleted NoFatChain companions can be read without trusting a released FAT chain.
     ResolveRecyclePaths(progress, result, [&](const Record& record, const std::span<BYTE> bytes)
     {
-        // Check the companion's directory entry and allocation before and after reading.
         Validate(record, progress);
-        ReadAt(ClusterOffset(static_cast<DWORD>(record.data.runs.front().lcn + ExFatFirstDataCluster)), bytes);
+        ReadAt(ClusterOffset(static_cast<DWORD>(record.data.runs.front().lcn + 2)), bytes);
         Validate(record, progress);
     });
 }
@@ -583,7 +563,7 @@ void ExFatRecovery::Validate(const Record& record, Progress& progress)
     std::array<BYTE, sizeof(ExFatBitmapEntry)> bitmap{};
     ReadAt(m_bitmapEntryOffset, bitmap);
     if (!std::ranges::equal(bitmap, m_bitmapEntry) ||
-        Chain(Read<ExFatBitmapEntry>(bitmap, 0).firstCluster, m_bitmapSize, false, progress) != m_bitmapClusters ||
+        Chain(Read<DWORD>(bitmap, 20), m_bitmapSize, false, progress) != m_bitmapClusters ||
         Chain(m_geometry.rootCluster, 0, false, progress) != m_rootClusters ||
         record.snapshot.size() < MinEntrySetSize || record.snapshot.size() > MaxEntrySetSize ||
         record.snapshot.size() % EntryBytes != 0 ||

@@ -1,4 +1,4 @@
-﻿// WinDirStat - Windows Directory Statistics
+// WinDirStat - Directory Statistics
 // Copyright © WinDirStat Team
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -741,6 +741,7 @@ void CTreeMap::DrawTreeMap(HDC dc, CRect rc, CItem* root, const Options* options
     {
         const CItem* item;
         CRect rc;
+        std::wstring label;
         bool showHeader;
     };
     std::vector<FolderDrawInfo> foldersToDraw;
@@ -812,8 +813,20 @@ void CTreeMap::DrawTreeMap(HDC dc, CRect rc, CItem* root, const Options* options
             CSize nameSize;
             GetTextExtentPoint32W(dc, name.data(), static_cast<int>(name.size()), &nameSize);
             const bool showHeader = state.rc.Height() > headerHeight + 2 * frameWidth && nameSize.cx <= textWidth;
+            std::wstring label;
+            if (showHeader)
+            {
+                label.assign(name);
+                if (m_options.showFolderSizes)
+                {
+                    std::wstring sizedLabel = std::format(L"{} ({})", label, FormatBytes(item->TmiGetSize()));
+                    CSize sizedLabelSize;
+                    GetTextExtentPoint32W(dc, sizedLabel.c_str(), static_cast<int>(sizedLabel.size()), &sizedLabelSize);
+                    if (sizedLabelSize.cx <= textWidth) label = std::move(sizedLabel);
+                }
+            }
 
-            foldersToDraw.push_back({ item, state.rc, showHeader });
+            foldersToDraw.push_back({ item, state.rc, std::move(label), showHeader });
             state.rc.Deflate(frameWidth, frameWidth);
             if (showHeader) state.rc.top += headerHeight;
 
@@ -868,7 +881,7 @@ void CTreeMap::DrawTreeMap(HDC dc, CRect rc, CItem* root, const Options* options
         for (auto& folder : foldersToDraw)
         {
             if (!folder.showHeader) continue;
-            const std::wstring_view label = folder.item->GetNameView(true);
+            const std::wstring_view label = folder.label;
             DrawTextW(dc, label.data(), static_cast<int>(label.size()), &folder.rc,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS);
         }
@@ -970,8 +983,7 @@ void CTreeMap::RenderLeaf(const BitmapView bitmap, const CItem* item,
 
 void CTreeMap::RenderRectangle(const BitmapView bitmap, const CRect& rc, const std::array<double, 4>& surface, const DWORD color) const
 {
-    if (rc.Width() <= 0 || rc.Height() <= 0)
-    {
+    if (rc.Width() <= 0 || rc.Height() <= 0)    {
         return;
     }
 

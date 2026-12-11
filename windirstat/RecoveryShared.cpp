@@ -29,27 +29,21 @@ struct RecycleHeaderV2
 {
     RecycleHeader header;
     DWORD pathLength;
-
     // Followed by pathLength UTF-16 characters, including the null terminator.
 };
 #pragma pack(pop)
 
 static_assert(sizeof(RecycleHeader) == 24 && sizeof(RecycleRecordV1) == 544 && sizeof(RecycleHeaderV2) == 28);
-
-constexpr ULONGLONG RecycleVersionFixedPath = 1;
-constexpr ULONGLONG RecycleVersionCountedPath = 2;
-constexpr DWORD RecoveryPausePollMilliseconds = 25;
+constexpr DWORD MaxRecyclePathLength = 32768;
 
 std::span<const BYTE> RecoveryShared::Slice(const std::span<const BYTE> bytes, const size_t offset, const size_t size)
 {
-    // Reject ranges outside the source buffer before creating a view.
     if (offset > bytes.size() || size > bytes.size() - offset) throw Failure{ {}, ERROR_INVALID_DATA };
     return bytes.subspan(offset, size);
 }
 
 std::wstring RecoveryShared::ReadName(const std::span<const BYTE> bytes, const size_t offset, const size_t length)
 {
-    // Copy the requested UTF-16 field and reject embedded null characters.
     const auto data = Slice(bytes, offset, length * sizeof(wchar_t));
     std::wstring result(length, L'\0');
     std::memcpy(result.data(), data.data(), data.size());
@@ -59,20 +53,18 @@ std::wstring RecoveryShared::ReadName(const std::span<const BYTE> bytes, const s
 
 void RecoveryShared::Progress::Check() const
 {
-    // Wait while paused, and propagate cancellation as a recovery failure.
-    while (paused.load(std::memory_order_relaxed) && !cancel.load(std::memory_order_relaxed))
-        Sleep(RecoveryPausePollMilliseconds);
+    while (paused.load(std::memory_order_relaxed) && !cancel.load(std::memory_order_relaxed)) Sleep(25);
     if (cancel.load(std::memory_order_relaxed)) throw Failure{ {}, ERROR_CANCELLED };
 }
 
 std::unique_ptr<RecoveryShared> RecoveryShared::Open(const std::wstring& root, Progress* progress)
 {
     if (progress) progress->Check();
-
-    // Identify the volume before selecting its filesystem's recovery reader.
-    wchar_t volume[MAX_PATH] = {}, filesystem[MAX_PATH] = {};
-    if (!GetVolumeNameForVolumeMountPointW(root.c_str(), volume, MAX_PATH) ||
-        !GetVolumeInformationW(volume, nullptr, 0, nullptr, nullptr, nullptr, filesystem, MAX_PATH))
+    wchar_t volume[MAX_PATH] = {};
+    if (!GetVolumeNameForVolumeMountPointW(root.c_str(), volume, MAX_PATH))
+        throw Failure{ {}, GetLastError() };
+    wchar_t filesystem[MAX_PATH] = {};
+    if (!GetVolumeInformationW(volume, nullptr, 0, nullptr, nullptr, nullptr, filesystem, MAX_PATH))
         throw Failure{ {}, GetLastError() };
     if (_wcsicmp(filesystem, L"NTFS") == 0) return std::make_unique<NtfsRecovery>(volume, progress);
     if (_wcsicmp(filesystem, L"exFAT") == 0) return std::make_unique<ExFatRecovery>(volume, progress);
@@ -83,7 +75,6 @@ std::unique_ptr<RecoveryShared> RecoveryShared::Open(const std::wstring& root, P
 
 RecoveryShared::RecoveryShared(const std::wstring& volumeName) : m_name(volumeName)
 {
-    // Open the source volume for shared, unbuffered reads.
     if (volumeName.empty() || volumeName.back() != L'\\') throw Failure{ {}, ERROR_INVALID_NAME };
     m_volume = CreateFileW(volumeName.substr(0, volumeName.size() - 1).c_str(), GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -93,7 +84,6 @@ RecoveryShared::RecoveryShared(const std::wstring& volumeName) : m_name(volumeNa
 
 std::wstring RecoveryShared::Recover(const Record& record, const std::wstring& folder, Progress& progress)
 {
-    // Resolve the destination and honor cancellation before filesystem-specific recovery.
     progress.Check();
     return RecoverFile(record, ValidateDestination(folder), progress);
 }
@@ -167,12 +157,11 @@ std::wstring RecoveryShared::ValidateDestination(const std::wstring& folder)
     const Handle directory(CloseHandle, CreateFileW(folder.c_str(), FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
     if (!directory.IsValid()) throw Failure{ {}, GetLastError() };
-    std::vector<wchar_t> path(MaxPathLength);
+    std::vector<wchar_t> path(32768);
 
     // Resolve aliases to a volume GUID so same-volume confirmation uses the actual destination.
     DWORD size = GetFinalPathNameByHandleW(directory, path.data(), static_cast<DWORD>(path.size()),
         FILE_NAME_NORMALIZED | VOLUME_NAME_GUID);
-
     // Network shares have no local volume GUID; DOS naming resolves mapped drives to canonical UNC paths.
     if (size == 0) size = GetFinalPathNameByHandleW(directory, path.data(), static_cast<DWORD>(path.size()),
         FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
@@ -192,12 +181,12 @@ std::wstring RecoveryShared::ValidateDestination(const std::wstring& folder)
 std::optional<RecoveryShared::RecycleInfo> RecoveryShared::ParseRecycleInfo(const std::span<const BYTE> bytes)
 {
     if (bytes.size() < sizeof(RecycleHeaderV2) ||
-        bytes.size() > sizeof(RecycleHeaderV2) + MaxPathLength * sizeof(wchar_t)) return {};
+        bytes.size() > sizeof(RecycleHeaderV2) + MaxRecyclePathLength * sizeof(wchar_t)) return {};
     const auto header = Read<RecycleHeader>(bytes, 0);
     std::wstring path;
 
     // Vista records have a fixed path buffer; newer records store its UTF-16 character count.
-    if (header.version == RecycleVersionFixedPath)
+    if (header.version == 1)
     {
         if (bytes.size() != sizeof(RecycleRecordV1)) return {};
         const auto record = Read<RecycleRecordV1>(bytes, 0);
@@ -205,10 +194,10 @@ std::optional<RecoveryShared::RecycleInfo> RecoveryShared::ParseRecycleInfo(cons
         if (end == std::end(record.path)) return {};
         path.assign(std::begin(record.path), end);
     }
-    else if (header.version == RecycleVersionCountedPath)
+    else if (header.version == 2)
     {
         const auto record = Read<RecycleHeaderV2>(bytes, 0);
-        if (record.pathLength < 2 || record.pathLength > MaxPathLength ||
+        if (record.pathLength < 2 || record.pathLength > MaxRecyclePathLength ||
             bytes.size() != sizeof(record) + record.pathLength * sizeof(wchar_t) ||
             Read<wchar_t>(bytes, bytes.size() - sizeof(wchar_t)) != L'\0') return {};
         path = ReadName(bytes, sizeof(record), record.pathLength - 1);
@@ -222,9 +211,9 @@ std::optional<RecoveryShared::RecycleInfo> RecoveryShared::ParseRecycleInfo(cons
     for (size_t i = 0; i < path.size(); ++i)
     {
         const wchar_t c = path[i];
-        if (c < FirstPrintableCharacter || IS_LOW_SURROGATE(c)) return {};
-        if (!IS_HIGH_SURROGATE(c)) continue;
-        if (++i == path.size() || !IS_LOW_SURROGATE(path[i])) return {};
+        if (c < 32 || (c >= 0xdc00 && c <= 0xdfff)) return {};
+        if (c < 0xd800 || c > 0xdbff) continue;
+        if (++i == path.size() || path[i] < 0xdc00 || path[i] > 0xdfff) return {};
     }
     return RecycleInfo{ header.originalSize, std::move(path) };
 }
@@ -238,7 +227,7 @@ void RecoveryShared::ResolveRecyclePaths(Progress& progress, ScanResult& result,
 
     const auto inRecycleBin = [](std::wstring_view path)
     {
-        if (path.starts_with(L'\\')) path.remove_prefix(1);
+        if (path.starts_with(L"\\")) path.remove_prefix(1);
         constexpr std::wstring_view root = L"$Recycle.Bin\\";
         return path.size() >= root.size() && _wcsnicmp(path.data(), root.data(), root.size()) == 0;
     };
@@ -248,10 +237,10 @@ void RecoveryShared::ResolveRecyclePaths(Progress& progress, ScanResult& result,
     {
         progress.Check();
         if (!inRecycleBin(record.path) ||
-            record.name.size() < RecycleNameStemLength || _wcsnicmp(record.name.c_str(), L"$I", 2) != 0 ||
-            (record.name.size() > RecycleNameStemLength && record.name[RecycleNameStemLength] != L'.') ||
+            record.name.size() < 8 || _wcsnicmp(record.name.c_str(), L"$I", 2) != 0 ||
+            (record.name.size() > 8 && record.name[8] != L'.') ||
             record.data.size < sizeof(RecycleHeaderV2) ||
-            record.data.size > sizeof(RecycleHeaderV2) + MaxPathLength * sizeof(wchar_t) ||
+            record.data.size > sizeof(RecycleHeaderV2) + MaxRecyclePathLength * sizeof(wchar_t) ||
             record.data.initialized != record.data.size) continue;
         try
         {
@@ -298,26 +287,24 @@ void RecoveryShared::ResolveRecyclePaths(Progress& progress, ScanResult& result,
 
 std::wstring RecoveryShared::SafeName(const std::wstring_view name)
 {
-    std::wstring result(name.substr(0, MaxFileNameLength));
+    std::wstring result(name.substr(0, 255));
 
     // Prefix only reserved device names, leaving ordinary recovered filenames unchanged.
     auto stem = result.substr(0, result.find(L'.'));
     while (!stem.empty() && stem.back() == L' ') stem.pop_back();
-    bool reserved = stem.size() == 4 && std::wstring_view(L"123456789\u00B9\u00B2\u00B3").contains(stem[3]) &&
+    bool reserved = stem.size() == 4 && std::wstring_view(L"123456789\u00b9\u00b2\u00b3").contains(stem[3]) &&
         (_wcsnicmp(stem.c_str(), L"COM", 3) == 0 || _wcsnicmp(stem.c_str(), L"LPT", 3) == 0);
     for (const auto device : { L"CON", L"PRN", L"AUX", L"NUL", L"CONIN$", L"CONOUT$" })
         reserved |= _wcsicmp(stem.c_str(), device) == 0;
-    if (reserved) result = L"_" + result.substr(0, MaxFileNameLength - 1);
-
-    // Preserve complete surrogate pairs while replacing characters that Windows cannot use in filenames.
-    if (!result.empty() && IS_HIGH_SURROGATE(result.back())) result.pop_back();
+    if (reserved) result = L"_" + result.substr(0, 254);
+    if (!result.empty() && result.back() >= 0xd800 && result.back() <= 0xdbff) result.pop_back();
     for (size_t i = 0; i < result.size(); ++i)
     {
         wchar_t& c = result[i];
-        if (IS_HIGH_SURROGATE(c) && i + 1 < result.size() &&
-            IS_LOW_SURROGATE(result[i + 1])) { ++i; continue; }
-        if (c < FirstPrintableCharacter || IS_HIGH_SURROGATE(c) || IS_LOW_SURROGATE(c) ||
-            std::wstring_view(L"<>:\"/\\|?*").contains(c)) c = L'_';
+        if (c >= 0xd800 && c <= 0xdbff && i + 1 < result.size() &&
+            result[i + 1] >= 0xdc00 && result[i + 1] <= 0xdfff) { ++i; continue; }
+        if (c < 32 || (c >= 0xd800 && c <= 0xdfff) || std::wstring_view(L"<>:\"/\\|?*").contains(c))
+            c = L'_';
     }
     while (!result.empty() && (result.back() == L'.' || result.back() == L' ')) result.pop_back();
     return result.empty() ? L"_" : result;
@@ -326,7 +313,8 @@ std::wstring RecoveryShared::SafeName(const std::wstring_view name)
 RecoveryShared::OutputFile::OutputFile(const std::wstring& folder, const Record& record)
 {
     ULARGE_INTEGER free = {};
-    if (!GetDiskFreeSpaceExW(folder.c_str(), &free, nullptr, nullptr)) throw Failure{ {}, GetLastError() };
+    if (!GetDiskFreeSpaceExW(folder.c_str(), &free, nullptr, nullptr))
+        throw Failure{ {}, GetLastError() };
     if (free.QuadPart < record.data.size) throw Failure{ {}, ERROR_DISK_FULL };
 
     // Keep record identifiers on temporary files so completed files retain their recovered names.
@@ -341,7 +329,6 @@ RecoveryShared::OutputFile::OutputFile(const std::wstring& folder, const Record&
 
 RecoveryShared::OutputFile::~OutputFile()
 {
-    // Delete an unfinished temporary file when recovery exits before commit.
     if (m_committed) return;
     FILE_DISPOSITION_INFO info{ TRUE };
     SetFileInformationByHandle(m_file, FileDispositionInfo, &info, sizeof(info));
@@ -349,7 +336,6 @@ RecoveryShared::OutputFile::~OutputFile()
 
 void RecoveryShared::OutputFile::Write(const std::span<const BYTE> bytes, Progress& progress) const
 {
-    // Honor cancellation and require the entire output chunk to be written.
     progress.Check();
     if (bytes.size() > MAXDWORD) throw Failure{ {}, ERROR_BUFFER_OVERFLOW };
     DWORD written = 0;

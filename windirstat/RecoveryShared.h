@@ -54,7 +54,6 @@ public:
         FILETIME modified = {};
         Stream data;
         std::vector<BYTE> snapshot;
-
         // exFAT entry sets may cross noncontiguous directory clusters.
         std::vector<ULONGLONG> entryOffsets;
         Confidence confidence = Confidence::High;
@@ -81,15 +80,9 @@ public:
         const std::function<void(const Record&)>& discovered = {}) = 0;
     std::wstring Recover(const Record& record, const std::wstring& folder, Progress& progress);
     static std::wstring ValidateDestination(const std::wstring& folder);
-
-    const std::wstring& Name() const
-    {
-        // Return the canonical volume identity used for destination checks.
-        return m_name;
-    }
+    const std::wstring& Name() const { return m_name; }
 
 protected:
-
     // Recovery I/O policy, independent of the individual filesystem's on-disk limits.
     static constexpr DWORD CopyBufferBytes = 1024 * 1024;
     static constexpr DWORD CachePageBytes = 64 * 1024;
@@ -121,8 +114,8 @@ protected:
     template <typename T>
     static T Read(const std::span<const BYTE> bytes, const size_t offset)
     {
-        // Copy bounded fields to avoid unaligned access to on-disk structures.
-        if (offset > bytes.size() || sizeof(T) > bytes.size() - offset) throw Failure{ {}, ERROR_INVALID_DATA };
+        if (offset > bytes.size() || sizeof(T) > bytes.size() - offset)
+            throw Failure{ {}, ERROR_INVALID_DATA };
         T value;
         std::memcpy(&value, bytes.data() + offset, sizeof(value));
         return value;
@@ -140,13 +133,7 @@ protected:
         OutputFile(const std::wstring& folder, const Record& record);
         ~OutputFile();
         void Write(std::span<const BYTE> bytes, Progress& progress) const;
-
-        const std::wstring& Path() const
-        {
-            // Return the recovered file's final destination path.
-            return m_path;
-        }
-
+        const std::wstring& Path() const { return m_path; }
         void Commit(const std::function<void()>& check, const FILETIME* created = nullptr,
             const FILETIME* modified = nullptr);
 
