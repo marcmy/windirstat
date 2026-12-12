@@ -1,0 +1,351 @@
+name: Sync upstream
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "29 */6 * * *"
+  push:
+    branches:
+      - master
+    paths:
+      - .github/workflows/sync-upstream.yml
+
+permissions: {}
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync-labels:
+    name: Sync upstream labels
+    if: github.repository == 'marcmy/windirstat'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Clone missing upstream labels
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          upstream=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.parent.full_name // empty')
+          if [[ -z "$upstream" ]]; then
+            echo "No upstream repository found; skipping label sync."
+            exit 0
+          fi
+          echo "Syncing labels from $upstream"
+          if ! gh label clone "$upstream" --repo "$GITHUB_REPOSITORY"; then
+            echo "::warning::Upstream label sync failed; the code sync can continue."
+            exit 1
+          fi
+
+  sync:
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    outputs:
+      candidate_sha: ${{ steps.merge.outputs.candidate_sha }}
+      original_sha: ${{ steps.merge.outputs.original_sha }}
+      conflict_sha: ${{ steps.merge.outputs.conflict_sha }}
+    steps:
+      - name: Check out fork branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Merge upstream conservatively
+        id: merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config merge.conflictStyle merge
+          git remote add upstream https://github.com/windirstat/windirstat.git
+          git fetch --prune --no-tags upstream master
+
+          original_head="$(git rev-parse HEAD)"
+          upstream_sha="$(git rev-parse upstream/master)"
+
+          if git merge-base --is-ancestor upstream/master HEAD; then
+            echo "Fork already contains current upstream master."
+            exit 0
+          fi
+
+          merge_status=0
+          git merge --no-commit --no-ff upstream/master || merge_status=$?
+
+          # Preserve the fork's automation and dependency update settings.
+          fork_paths=(.github/workflows .github/actions .github/scripts .github/dependabot.yml)
+          for path in "${fork_paths[@]}"; do
+            git rm -r -q -f --ignore-unmatch -- "$path"
+            if git cat-file -e "$original_head:$path" 2>/dev/null; then
+              git checkout "$original_head" -- "$path"
+            fi
+          done
+
+          # resource.h is generated and upstream may renumber nearly every ID.
+          # Rebuild it from upstream and re-add the one fork-specific command ID
+          # instead of splicing two generated ID tables together.
+          if git diff --name-only --diff-filter=U | grep -Fxq 'windirstat/resource.h'; then
+            echo "Reconciling generated resource IDs with upstream."
+            git checkout --theirs -- windirstat/resource.h
+
+            next_value="$(awk '$2 == "_APS_NEXT_COMMAND_VALUE" { print $3; exit }' windirstat/resource.h)"
+            if [[ -z "$next_value" ]]; then
+              echo "::error::Upstream resource.h layout changed; no next command value found."
+              exit 1
+            fi
+
+            preferred=32975
+            if grep -Eq "^#define[[:space:]]+ID_[A-Z0-9_]+[[:space:]]+$preferred([[:space:]]|$)" windirstat/resource.h; then
+              custom_value="$next_value"
+            else
+              custom_value="$preferred"
+            fi
+            new_next=$(( next_value > custom_value + 1 ? next_value : custom_value + 1 ))
+
+            tmp="$(mktemp)"
+            awk -v value="$custom_value" '
+              /^#define IDS_APP_TITLE[[:space:]]/ && !inserted {
+                printf "#define ID_TREEMAP_SHOW_FOLDER_SIZES    %s\n", value
+                inserted=1
+              }
+              { print }
+              END { if (!inserted) exit 2 }
+            ' windirstat/resource.h > "$tmp"
+            mv "$tmp" windirstat/resource.h
+
+            tmp="$(mktemp)"
+            awk -v value="$new_next" '
+              /^#define _APS_NEXT_COMMAND_VALUE[[:space:]]/ {
+                printf "#define _APS_NEXT_COMMAND_VALUE         %s\n", value
+                found=1
+                next
+              }
+              { print }
+              END { if (!found) exit 2 }
+            ' windirstat/resource.h > "$tmp"
+            mv "$tmp" windirstat/resource.h
+            git add -- windirstat/resource.h
+          fi
+
+          # Do not splice incompatible implementations together automatically.
+          # Clean merges and explicitly reconciled generated IDs still sync unattended.
+          unresolved="$(git diff --name-only --diff-filter=U)"
+          if [[ -n "$unresolved" ]]; then
+            echo "::notice::Upstream merge conflicts require review."
+            printf '%s\n' "$unresolved"
+            echo "conflict_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$merge_status" -ne 0 ]] && ! git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+            echo "::error::git merge failed without a resolvable merge state."
+            exit "$merge_status"
+          fi
+
+          # Fail safely if resource regeneration emits literal escaped newlines.
+          if grep -Fq '\n#define ' windirstat/resource.h; then
+            echo "::error::Malformed resource.h: literal \n before #define."
+            exit 1
+          fi
+
+          git commit -m "Merge upstream windirstat/windirstat master"
+          git diff HEAD^1 HEAD --check
+          git branch sync-candidate HEAD
+          git bundle create "$RUNNER_TEMP/sync-candidate.bundle" refs/heads/sync-candidate ^"$original_head"
+          echo "candidate_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "original_sha=$original_head" >> "$GITHUB_OUTPUT"
+
+      - name: Upload exact merge candidate
+        if: steps.merge.outputs.candidate_sha != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sync-candidate
+          path: ${{ runner.temp }}/sync-candidate.bundle
+          if-no-files-found: error
+          retention-days: 1
+
+  report-conflict:
+    needs: sync
+    if: needs.sync.outputs.conflict_sha != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Check out fork branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Open upstream conflict pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FORK_BRANCH: master
+          UPSTREAM_REF: ${{ needs.sync.outputs.conflict_sha }}
+          UPSTREAM_NAME: windirstat/windirstat@master
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/windirstat/windirstat.git "$UPSTREAM_REF"
+          bash .github/scripts/create-upstream-conflict-pr.sh
+
+  stage-candidate:
+    needs: sync
+    if: needs.sync.outputs.candidate_sha != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      candidate_branch: ${{ steps.stage.outputs.candidate_branch }}
+    steps:
+      - name: Check out trusted master
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Download exact merge candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sync-candidate
+          path: ${{ runner.temp }}/sync-candidate
+      - name: Stage candidate without executing its code
+        id: stage
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ needs.sync.outputs.candidate_sha }}
+          ORIGINAL_SHA: ${{ needs.sync.outputs.original_sha }}
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/sync-candidate/sync-candidate.bundle"
+          git bundle verify "$bundle"
+          git fetch "$bundle" refs/heads/sync-candidate
+          test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE_SHA"
+          test "$(git rev-parse "$CANDIDATE_SHA^1")" = "$ORIGINAL_SHA"
+          test "$(git rev-parse HEAD)" = "$ORIGINAL_SHA"
+          git diff --exit-code "$ORIGINAL_SHA" "$CANDIDATE_SHA" -- .github/workflows
+          branch="sync-candidate/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          git push origin "$CANDIDATE_SHA:refs/heads/$branch"
+          echo "candidate_branch=$branch" >> "$GITHUB_OUTPUT"
+
+  build-candidate:
+    needs: [sync, stage-candidate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Dispatch isolated branch build and verify result
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_SHA: ${{ needs.sync.outputs.candidate_sha }}
+          CANDIDATE_BRANCH: ${{ needs.stage-candidate.outputs.candidate_branch }}
+        run: |
+          set -euo pipefail
+          # Run in the candidate branch's cache scope, not master's.
+          gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref "$CANDIDATE_BRANCH"
+          run_id=""
+          for attempt in {1..30}; do
+            run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow build.yml \
+              --branch "$CANDIDATE_BRANCH" --event workflow_dispatch --limit 10 \
+              --json databaseId,headSha --jq ".[] | select(.headSha == \"$CANDIDATE_SHA\") | .databaseId" | head -n 1)"
+            if [[ -n "$run_id" ]]; then break; fi
+            sleep 5
+          done
+          if [[ ! "$run_id" =~ ^[0-9]+$ ]]; then
+            echo "::error::Could not locate the dispatched candidate build."
+            exit 1
+          fi
+          echo "Candidate build: https://github.com/$GITHUB_REPOSITORY/actions/runs/$run_id"
+          for attempt in {1..180}; do
+            result="$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json status,conclusion,headSha)"
+            test "$(jq -r .headSha <<< "$result")" = "$CANDIDATE_SHA"
+            if [[ "$(jq -r .status <<< "$result")" == completed ]]; then
+              test "$(jq -r .conclusion <<< "$result")" = success
+              exit
+            fi
+            sleep 10
+          done
+          echo "::error::Candidate build did not complete within the polling window."
+          exit 1
+
+  publish:
+    needs: [sync, stage-candidate, build-candidate]
+    if: needs.build-candidate.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      published_sha: ${{ steps.publish.outputs.published_sha }}
+    steps:
+      - name: Check out trusted master
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Download exact merge candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sync-candidate
+          path: ${{ runner.temp }}/sync-candidate
+      - name: Publish only the successfully built revision
+        id: publish
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ needs.sync.outputs.candidate_sha }}
+          ORIGINAL_SHA: ${{ needs.sync.outputs.original_sha }}
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/sync-candidate/sync-candidate.bundle"
+          git bundle verify "$bundle"
+          git fetch "$bundle" refs/heads/sync-candidate
+          test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE_SHA"
+          test "$(git rev-parse "$CANDIDATE_SHA^1")" = "$ORIGINAL_SHA"
+          git fetch origin master
+          test "$(git rev-parse origin/master)" = "$ORIGINAL_SHA"
+          git push origin "$CANDIDATE_SHA:refs/heads/master"
+          echo "published_sha=$CANDIDATE_SHA" >> "$GITHUB_OUTPUT"
+
+  audit-synced-workflows:
+    name: Audit synced GitHub Actions
+    needs: publish
+    if: always() && needs.publish.outputs.published_sha != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out synchronized revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.publish.outputs.published_sha }}
+          persist-credentials: false
+      - name: Report workflow security findings
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: v1.33.1
+          min-severity: medium
+          min-confidence: high
+          strict-collection: true
+          advanced-security: false
+          annotations: true
