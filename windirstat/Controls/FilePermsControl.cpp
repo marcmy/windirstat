@@ -84,7 +84,7 @@ std::vector<const CItem*> CFilePermsControl::BuildScanList(const CItem* docRoot)
         const CItem* item = stack.back();
         stack.pop_back();
         if (!item->SupportsFilesystemApis()) continue;
-        if (!item->IsLeaf()) for (const CItem* child : item->GetChildren()) stack.push_back(child);
+        if (!item->IsLeaf()) stack.append_range(item->GetChildren());
         if (item->IsTypeOrFlag(IT_DRIVE, IT_DIRECTORY, IT_FILE) && !item->IsTypeOrFlag(ITF_RESERVED)) items.push_back(item);
     }
     return items;
@@ -104,7 +104,8 @@ std::vector<CItemPerm*> CFilePermsControl::ScanItems(const std::vector<const CIt
         std::atomic<size_t> cursor = 0;
         std::mutex resultsMutex;
         std::vector<std::jthread> workers;
-        for (int t = 0, n = std::clamp<int>(COptions::ScanningThreads, 1, MAX_SCANNING_THREADS); t < n; t++)
+        const size_t limit = std::clamp<int>(COptions::ScanningThreads, 1, MAX_SCANNING_THREADS);
+        for (size_t t = 0; t < std::min(limit, items.size()); ++t)
         {
             workers.emplace_back([&]
             {

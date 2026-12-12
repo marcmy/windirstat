@@ -86,9 +86,9 @@ void CFileDupeControl::ProcessDuplicate(CItem* item, BlockingQueue<CItem*>* queu
             continue;
         }
 
-        // Add this hash to the tracker
+        // Only a new group takes the digest, so a matching key stays available for publishing duplicates.
         HashKey key{ size, std::move(hash) };
-        auto& entry = m_hashTrackers[level][key];
+        auto& entry = m_hashTrackers[level].try_emplace(std::move(key)).first->second;
         entry.emplace_back(itemToHash);
         if (entry.size() < 2) continue;
 
@@ -226,6 +226,7 @@ void CFileDupeControl::RemoveItems(std::span<CItem* const> items)
     }
 
     // Detach visible rows once, then compact each surviving group's children and the root.
+    if (removed.empty()) return;
     OnItemsRemoved(removed);
     for (auto* parent : m_nodeTracker | std::views::values) parent->RemoveDupeItemChildren(removed);
     m_rootItem->RemoveDupeItemChildren(removed);

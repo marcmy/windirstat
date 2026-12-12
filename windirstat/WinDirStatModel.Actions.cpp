@@ -221,9 +221,8 @@ void CWinDirStatModel::OnFilterExcludeItem()
         std::wstring value = isFile ? item->GetName() : item->GetPath();
 
         // Regex filters must read the selected name literally.
-        if (COptions::FilteringUseRegex)
-            value = std::regex_replace(value, std::wregex(LR"([.^$|()\[\]{}*+?\\])"), LR"(\$&)");
-        else value = EscapeGlobLiteral(value);
+        value = EscapeGlobLiteral(value);
+        if (COptions::FilteringUseRegex) value = GlobToRegex(value, false);
         std::wstring& current = isFile ?
             COptions::FilteringExcludeFiles.Obj() : COptions::FilteringExcludeDirs.Obj();
         if (!current.empty() && current.back() != L'\n') current += L"\r\n";
@@ -352,7 +351,7 @@ void CWinDirStatModel::OnRemoveShadowCopies() const
         RemoveWmiInstances(L"Win32_ShadowCopy", pdlg);
     }).ShowModal();
 
-    GetRootItem()->UpdateFreeSpaceItem();
+    GetRootItem()->UpdateSpaceItems();
 }
 
 void CWinDirStatModel::OnUpdateViewSpaceItem(CCmdUI* pCmdUI)
@@ -625,7 +624,7 @@ void CWinDirStatModel::RemoveLocalProfiles(const std::wstring_view whereClause) 
         RemoveWmiInstances(L"Win32_UserProfile", pdlg, whereClause.data());
     }).ShowModal();
 
-    GetRootItem()->UpdateFreeSpaceItem();
+    GetRootItem()->UpdateSpaceItems();
     CComHeapPtr<wchar_t> profilePath;
     if (SHGetKnownFolderPath(FOLDERID_UserProfiles, 0, nullptr, &profilePath) == S_OK && profilePath)
     {
@@ -1286,7 +1285,11 @@ void CWinDirStatModel::StartScanningEngine(std::vector<CItem*> items)
 
             // Starting a stopped distribution takes seconds and memory, so only a request opens one
             auto shown = std::move(requestedWslDisks);
-            if (COptions::ScanWslDisks && !wslDisks.empty()) shown.append_range(FinderWsl::GetRunningDistros());
+            if (COptions::ScanWslDisks && !wslDisks.empty())
+            {
+                auto running = FinderWsl::GetRunningDistros();
+                shown.append_range(running | std::views::as_rvalue);
+            }
             std::erase_if(wslDisks, [&](const WslDistro& distro) { return !std::ranges::any_of(shown,
                 [&](const auto& name) { return _wcsicmp(name.c_str(), distro.name.c_str()) == 0; }); });
         }
@@ -1402,7 +1405,8 @@ void CWinDirStatModel::StartScanningEngine(std::vector<CItem*> items)
         }
 
         // Recompute ancestor completeness after branch refreshes without hiding untouched failures.
-        CItem::ReconcileScanResults(GetRootItem(), stopReason == Stop);
+        for (auto* folder : CItem::CollectFolders(GetRootItem()) | std::views::reverse)
+            folder->ReconcileScanResult(stopReason == Stop);
         constexpr size_t maxReported = 10;
         std::wstring scanErrors;
         std::unordered_set<std::wstring> reported;
@@ -1459,8 +1463,7 @@ void CWinDirStatModel::StartScanningEngine(std::vector<CItem*> items)
             // Scan the tree headlessly and exit with success == 0 or failure == 1
             if (!HasRootItem()) ExitProcess(1);
             const auto rows = CFilePermsControl::ScanTree(GetRootItem());
-            const std::vector<const CItemPerm*> ptrs(rows.begin(), rows.end());
-            ExitProcess(SavePermissions(permsSavePath, ptrs) && !GetRootItem()->IsTypeOrFlag(ITF_SCANERROR) ? 0 : 1);
+            ExitProcess(SavePermissions(permsSavePath, rows) && !GetRootItem()->IsTypeOrFlag(ITF_SCANERROR) ? 0 : 1);
         }
 
         CMainFrame::Get()->InvokeInMessageThread([]

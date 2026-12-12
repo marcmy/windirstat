@@ -46,7 +46,7 @@ bool Localization::CrackStrings(const std::wstring_view data)
         ReplaceString(line, L"\\t", L"\t");
         if (const auto e = line.find_first_of(wds::chrEqual); e != wds::szNpos)
         {
-            m_map[line.substr(0, e)] = line.substr(e + 1);
+            m_map[line.substr(0, e)].assign(line, e + 1);
             loaded = true;
         }
     }
@@ -91,8 +91,10 @@ bool Localization::LoadResource(const LANGID language)
     const LCID lcid = MAKELCID(language, SORT_DEFAULT);
 
     // Parse a "[language]" section of the combined resource up to the next section
-    const auto crackSection = [](const std::wstring& name)
+    bool englishLoaded = false;
+    const auto crackSection = [&](const std::wstring& name)
     {
+        if (englishLoaded && name == L"en") return true;
         const std::wstring_view data = GetResourceData();
         const std::wstring header = L"\n[" + name + L"]";
         const size_t start = data.find(header);
@@ -101,7 +103,7 @@ bool Localization::LoadResource(const LANGID language)
     };
 
     // Load English strings first as a baseline fallback
-    crackSection(L"en");
+    englishLoaded = crackSection(L"en");
     m_rightToLeft = false;
 
     if (GetLocaleInfo(lcid, LOCALE_SLANGUAGE, nullptr, 0) == 0) return true;
@@ -195,14 +197,13 @@ bool Localization::LoadExternalLanguage(const LCTYPE lcttype, const LCID lcid)
 bool Localization::LoadFile(const std::wstring& file)
 {
     // Open the file
-    std::ifstream f(file, std::ios::binary);
-    if (!f) return {};
+    std::ifstream f(file, std::ios::binary | std::ios::ate);
+    const std::streamoff size = f.tellg();
+    if (size <= 0 || size > std::numeric_limits<int>::max()) return false;
 
-    const std::vector b((std::istreambuf_iterator(f)), {});
-    if (b.empty()) return {};
-
-    // Process the data
-    return CrackStrings(ConvertToWideString({ b.data(), b.size() }));
+    // Process the data after reading the complete file.
+    std::string data(static_cast<size_t>(size), '\0');
+    return f.seekg(0) && f.read(data.data(), size) && CrackStrings(ConvertToWideString(data));
 }
 
 std::wstring Localization::ConvertToWideString(const std::string_view & sv)
@@ -213,9 +214,11 @@ std::wstring Localization::ConvertToWideString(const std::string_view & sv)
         static_cast<int>(sv.size()), nullptr, 0);
     if (required <= 0) return {};
 
-    std::wstring out(required, L'\0');
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, sv.data(),
-        static_cast<int>(sv.size()), out.data(), required) <= 0) return {};
+    std::wstring out;
+    out.resize_and_overwrite(static_cast<size_t>(required), [&](wchar_t* data, size_t) noexcept {
+        return static_cast<size_t>(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, sv.data(),
+            static_cast<int>(sv.size()), data, required));
+    });
 
     return out;
 }

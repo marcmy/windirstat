@@ -466,7 +466,7 @@ FinderRemote::Page FinderRemote::ReadS3Page(const bool recursive, const unsigned
                     &time.wDay, &time.wHour, &time.wMinute, &time.wSecond) == 6 &&
                 SystemTimeToFileTime(&time, &entry.modified));
         }
-        RemoteCheck(recursive || entry.key.substr(m_target.prefix.size()).find(L'/') == std::wstring::npos);
+        RemoteCheck(recursive || entry.key.find(L'/', m_target.prefix.size()) == std::wstring::npos);
         page.entries.push_back(std::move(entry));
     }
     return page;
@@ -481,7 +481,7 @@ static std::wstring RemoteEncodePath(const std::wstring_view path)
     {
         if (!first) encoded += '/';
         first = false;
-        const std::wstring_view component(part.begin(), part.end());
+        const std::wstring_view component(part);
         if (component == L".") encoded += "%2E";
         else if (component == L"..") encoded += "%2E%2E";
         else encoded += RemoteEncode(component);
@@ -550,7 +550,7 @@ static RemoteAzureSpec RemoteAzureAuthorize(StorageSource& source, const RemoteT
         std::set<std::wstring> fields;
         for (const auto part : std::views::split(sas, L'&'))
         {
-            const std::wstring_view field(part.begin(), part.end());
+            const std::wstring_view field(part);
             const auto equal = field.find(L'=');
             RemoteCheck(equal != field.npos);
             const std::wstring name(field.substr(0, equal));
@@ -637,14 +637,17 @@ FinderRemote::Page FinderRemote::ReadAzurePage(const bool recursive, const bool 
             if (entry.key + L"/" == m_target.prefix) continue;
         }
         RemoteCheck(recursive || entry.key.starts_with(m_target.prefix) &&
-            entry.key.substr(m_target.prefix.size()).find(L'/') == std::wstring::npos);
+            entry.key.find(L'/', m_target.prefix.size()) == std::wstring::npos);
         page.entries.push_back(std::move(entry));
     }
     page.nextToken = marker->text;
 
     // A concrete directory sorts first among names sharing its text, so one result finds it without its siblings.
     if (recursive && !probe && m_token.empty() && m_target.prefix.ends_with(L'/'))
-        page.entries.append_range(ReadAzurePage(true, true).entries);
+    {
+        auto probePage = ReadAzurePage(true, true);
+        page.entries.append_range(probePage.entries | std::views::as_rvalue);
+    }
     return page;
 }
 
@@ -731,7 +734,7 @@ FinderRemote::Page FinderRemote::ReadWebDavPage(const bool selfOnly)
             }
         }
         RemoteCheck(entry.key.starts_with(m_target.prefix) && entry.key.size() > m_target.prefix.size() &&
-            entry.key.substr(m_target.prefix.size()).find(L'/') == std::wstring::npos);
+            entry.key.find(L'/', m_target.prefix.size()) == std::wstring::npos);
         page.entries.push_back(std::move(entry));
     });
     RemoteCheck(document.name == L"multistatus" && document.space == L"DAV:" && self);
@@ -954,8 +957,7 @@ static bool RemoteS3DeleteBatch(StorageSource& source, const RemoteTarget& targe
     RemoteStatus(response, 200);
     const auto document = RemoteReadXml(response.body, nullptr, progress);
     RemoteCheck(document.name == L"DeleteResult");
-    std::unordered_set<std::wstring> pending;
-    for (const auto& object : objects) pending.insert(object);
+    std::unordered_set<std::wstring_view> pending(std::from_range, objects);
     std::wstring errors;
     for (const auto& result : document.children)
     {
@@ -985,7 +987,7 @@ static bool RemoteAzureDeleteBatch(StorageSource& source, const RemoteTarget& ta
         bool writable = false;
         for (const auto part : std::views::split(sas, L'&'))
         {
-            const std::wstring_view field(part.begin(), part.end());
+            const std::wstring_view field(part);
             if (field.starts_with(L"sp=")) writable = RemoteDecode(field.substr(3)).contains(L'w');
         }
         if (!writable) return false;

@@ -171,7 +171,8 @@ public:
     }
     ScanResult GetScanResult() const;
     void SetScanResult(ScanResult result);
-    static void ReconcileScanResults(CItem* root, bool cancelled = false);
+    static std::vector<CItem*> CollectFolders(CItem* root);
+    void ReconcileScanResult(bool cancelled = false);
     bool HasShellIdentity() const noexcept;
     void AddChild(CItem* child, bool addOnly = false);
     void RemoveChild(CItem* child) const;
@@ -273,9 +274,8 @@ public:
     CItem* FindRecyclerItem() const;
     void CreateSpaceItem(ITEMTYPE type);
     CItem* FindChildByType(ITEMTYPE type) const;
-    void UpdateFreeSpaceItem();
+    void UpdateSpaceItems(bool updateUnknown = false);
     void RemoveSpaceItem(CItem* child);
-    void UpdateUnknownItem() const;
     void UpwardDrivePacman() const;
 
     // WSL trees and the virtual disks shown as the distribution's files

@@ -67,11 +67,26 @@ static std::string JsonUnescape(const std::string_view sv)
     return out;
 }
 
-// Parse one JSON object {…} from the stream into a key→wstring map; returns false at ']'/EOF
-static bool JsonReadObject(std::istream& in, std::unordered_map<std::wstring, std::wstring>& obj)
+enum : std::uint8_t
 {
-    obj.clear();
-    std::string linebuf;
+    FIELD_NAME,
+    FIELD_FILES,
+    FIELD_FOLDERS,
+    FIELD_SIZE_LOGICAL,
+    FIELD_SIZE_PHYSICAL,
+    FIELD_ATTRIBUTES,
+    FIELD_LAST_CHANGE,
+    FIELD_ATTRIBUTES_WDS,
+    FIELD_INDEX,
+    FIELD_OWNER,
+    FIELD_COUNT
+};
+
+// Read one object's recognized fields, keeping the first occurrence of each key.
+static bool JsonReadObject(std::istream& in, const std::unordered_map<std::string, size_t>& columns,
+    std::wstring (&fields)[FIELD_COUNT], std::string& linebuf)
+{
+    std::array<bool, FIELD_COUNT> seen{};
     while (std::getline(in, linebuf))
     {
         // Trim leading whitespace
@@ -86,14 +101,14 @@ static bool JsonReadObject(std::istream& in, std::unordered_map<std::wstring, st
         const char* keyStart = p + 1;
         const char* colon = strchr(keyStart, ':');
         if (!colon) continue;
-        std::wstring key = Localization::ConvertToWideString(JsonUnescape(
-            std::string_view(keyStart, colon)));
+        const auto field = columns.find(JsonUnescape(std::string_view(keyStart, colon)));
+        if (field == columns.end() || std::exchange(seen[field->second], true)) continue;
 
         // Parse value (string or bare numeric)
         const char* valp = colon + 1;
         while (*valp == ' ' || *valp == '\t') ++valp;
 
-        std::wstring value;
+        auto& value = fields[field->second];
         if (*valp == '"')
         {
             // Quoted string — unescape inner content
@@ -108,27 +123,9 @@ static bool JsonReadObject(std::istream& in, std::unordered_map<std::wstring, st
             if (raw.ends_with(',')) raw.remove_suffix(1);
             value = Localization::ConvertToWideString(raw);
         }
-        obj.emplace(std::move(key), std::move(value));
     }
     return false;
 }
-
-enum : std::uint8_t
-{
-    FIELD_NAME,
-    FIELD_FILES,
-    FIELD_FOLDERS,
-    FIELD_SIZE_LOGICAL,
-    FIELD_SIZE_PHYSICAL,
-    FIELD_ATTRIBUTES,
-    FIELD_LAST_CHANGE,
-    FIELD_ATTRIBUTES_WDS,
-    FIELD_INDEX,
-    FIELD_OWNER,
-    FIELD_SCAN_OUTCOME,
-    FIELD_SCAN_ERROR,
-    FIELD_COUNT
-};
 
 static std::vector<std::wstring> GetScanColumns()
 {
@@ -144,9 +141,7 @@ static std::vector<std::wstring> GetScanColumns()
         Localization::Lookup(IDS_COL_LAST_CHANGE),
         Localization::LookupNeutral(IDS_APP_TITLE) + L" " + Localization::Lookup(IDS_COL_ATTRIBUTES),
         Localization::Lookup(IDS_COL_INDEX),
-        Localization::Lookup(IDS_COL_OWNER),
-        L"ScanOutcome",
-        L"ScanError"
+        Localization::Lookup(IDS_COL_OWNER)
     };
 }
 
@@ -194,30 +189,25 @@ static std::string QuoteAndConvert(const std::wstring_view inc)
 
 // ── shared item-construction helper ─────────────────────────────────────────
 
-static constexpr std::array<std::wstring_view, 7> scanOutcomes =
-    { L"not-started", L"complete", L"partial", L"cancelled", L"missing", L"connection-error", L"enumeration-error" };
-
 static void FinalizeImportedResults(CItem* root)
 {
-    if (root == nullptr) return;
-    std::vector<CItem*> items{ root };
-    for (size_t i = 0; i < items.size(); ++i)
-        if (!items[i]->IsLeaf()) for (auto* child : items[i]->GetChildren())
-            if (!child->IsLeaf()) items.push_back(child);
-
-    // Reconstruct known local bytes under mixed containers whose exported physical total is unknown.
-    for (auto* item : items | std::views::reverse)
+    // Reconstruct known local bytes and scan outcomes after processing each folder's children.
+    for (auto* item : CItem::CollectFolders(root) | std::views::reverse)
     {
-        if (!item->HasSizePhysical() && !item->IsLeaf())
+        if (!item->HasSizePhysical())
         {
             ULONGLONG physical = 0;
             for (const auto* child : item->GetChildren()) physical += child->GetSizePhysicalRaw();
             item->SetSizePhysical(physical);
         }
-        if (!item->IsLeaf())
-            item->SortItemsBySize(COptions::TreeMapUseLogical);
+        item->SortItemsBySize(COptions::TreeMapUseLogical);
+
+        // An incomplete flag belongs to this folder when none of its children account for it.
+        const bool partial = item->IsTypeOrFlag(ITF_SCANERROR) && std::ranges::none_of(item->GetChildren(),
+            [](const CItem* child) { return child->IsTypeOrFlag(ITF_SCANERROR); });
+        item->SetScanResult({ partial ? ScanOutcome::Partial : ScanOutcome::Complete, {} });
+        item->ReconcileScanResult();
     }
-    CItem::ReconcileScanResults(root);
 }
 
 // Build a CItem from decoded field values, attach to tree, and register in parentMap
@@ -225,8 +215,7 @@ static CItem* BuildAndAttachItem(const std::wstring& namePath, const std::wstrin
     const std::wstring_view lastChange, const std::wstring_view sizePhysical, const std::wstring_view sizeLogical,
     const std::wstring_view index, const std::wstring_view attributes, const std::wstring_view files,
     const std::wstring_view folders, CItem*& newroot,
-    std::unordered_map<std::wstring, CItem*, string_hash, std::equal_to<>>& parentMap,
-    const std::wstring_view scanOutcome = {}, const std::wstring_view scanError = {})
+    std::unordered_map<std::wstring, CItem*, string_hash, std::equal_to<>>& parentMap)
 {
     const auto type = static_cast<ITEMTYPE>(wcstoull(wdsAttr.data(), nullptr, 16));
     const bool isMtp = (type & ITF_MTP) != 0;
@@ -239,7 +228,7 @@ static CItem* BuildAndAttachItem(const std::wstring& namePath, const std::wstrin
     if (itType != IT_MYCOMPUTER && itType != IT_DRIVE && itType != IT_DIRECTORY &&
         itType != IT_FILE && itType != IT_FREESPACE && itType != IT_UNKNOWN) return nullptr;
     const bool isRoot = (type & ITF_ROOTITEM) != 0;
-    if (isRoot && (newroot != nullptr || (itType & IT_CONTAINER) == 0) ||
+    if (namePath.empty() || isRoot && (newroot != nullptr || (itType & IT_CONTAINER) == 0) ||
         !isRoot && itType == IT_MYCOMPUTER) return nullptr;
 
     std::wstring_view displayName = namePath;
@@ -313,11 +302,6 @@ static CItem* BuildAndAttachItem(const std::wstring& namePath, const std::wstrin
         wcstoull(sizeLogical.data(), nullptr, 10),
         wcstoull(index.data(), nullptr, 16), attrs, wcstoul(files.data(),   nullptr, 10),
         wcstoul(folders.data(), nullptr, 10));
-    const auto outcome = std::ranges::find(scanOutcomes, scanOutcome);
-    newitem->SetScanResult({ outcome != scanOutcomes.end() ?
-        static_cast<ScanOutcome>(outcome - scanOutcomes.begin()) :
-        (type & ITF_SCANERROR) != 0 ? ScanOutcome::Partial : ScanOutcome::Complete,
-        StorageSource::DisplayName(scanError) });
     if (isMtpRoot)
         newitem->SetIndex(FinderMtp::RegisterPath(mtpPath, !mtpName.empty() ? mtpPath : std::wstring{}));
 
@@ -363,34 +347,31 @@ static CItem* LoadResultsCsv(std::ifstream& reader)
         if (linebuf.empty()) continue;
 
         // Convert to wide string
-        line.resize(linebuf.size() + 1);
-        const int size = MultiByteToWideChar(CP_UTF8, 0, linebuf.c_str(), -1,
-            line.data(), static_cast<int>(line.size()));
-        if (size == 0) continue;
-        line.resize(size - static_cast<size_t>(1));
+        const size_t bufferSize = std::min<size_t>(linebuf.size() + 1, INT_MAX);
+        int written = 0;
+        line.resize_and_overwrite(bufferSize, [&](wchar_t* data, const size_t capacity) noexcept {
+            written = MultiByteToWideChar(CP_UTF8, 0, linebuf.c_str(), -1, data, static_cast<int>(capacity));
+            return written ? static_cast<size_t>(written - 1) : 0uz;
+        });
+        if (written == 0) continue;
 
         // Parse all fields
-        for (size_t pos = 0; pos < line.length(); pos++) [[msvc::forceinline_calls]]
+        for (size_t pos = 0; ; ++pos) [[msvc::forceinline_calls]]
         {
-            const size_t comma = line.find(L',', pos);
-            size_t end = comma == std::wstring::npos ? line.length() : comma;
-
-            // Adjust for quoted fields
-            const bool quoted = line.at(pos) == L'"';
-            if (quoted)
+            const bool quoted = line[pos] == L'"';
+            if (quoted) ++pos;
+            const size_t delimiter = line.find(quoted ? L'"' : L',', pos);
+            if (quoted && (delimiter == std::wstring::npos ||
+                (delimiter + 1 < line.size() && line[delimiter + 1] != L',')))
             {
-                pos = pos + 1;
-                end = line.find(L'"', pos);
-                if (end == std::wstring::npos)
-                {
-                    delete newroot;
-                    return nullptr;
-                }
+                delete newroot;
+                return nullptr;
             }
-
+            const size_t end = delimiter == std::wstring::npos ? line.size() : delimiter;
             line[end] = L'\0';
             fields.emplace_back(line.data() + pos, end - pos);
             pos = end + (quoted ? 1 : 0);
+            if (pos >= line.size()) break;
         }
 
         // Process the header if not done already
@@ -421,17 +402,15 @@ static CItem* LoadResultsCsv(std::ifstream& reader)
             fields[orderMap[FIELD_LAST_CHANGE]], fields[orderMap[FIELD_SIZE_PHYSICAL]],
             fields[orderMap[FIELD_SIZE_LOGICAL]], fields[orderMap[FIELD_INDEX]],
             fields[orderMap[FIELD_ATTRIBUTES]], fields[orderMap[FIELD_FILES]],
-            fields[orderMap[FIELD_FOLDERS]], newroot, parentMap,
-            orderMap[FIELD_SCAN_OUTCOME] < fields.size() ? fields[orderMap[FIELD_SCAN_OUTCOME]] : std::wstring_view{},
-            orderMap[FIELD_SCAN_ERROR] < fields.size() ? fields[orderMap[FIELD_SCAN_ERROR]] : std::wstring_view{}))
+            fields[orderMap[FIELD_FOLDERS]], newroot, parentMap))
         {
             delete newroot;
             return nullptr;
         }
     }
 
+    if (reader.bad() || !reader.eof()) { delete newroot; return nullptr; }
     FinalizeImportedResults(newroot);
-
     return newroot;
 }
 
@@ -440,13 +419,12 @@ static CItem* LoadResultsCsv(std::ifstream& reader)
 static CItem* LoadResultsJson(std::ifstream& reader)
 {
     // Build the same column-name → field-index mapping reused from CSV
-    std::unordered_map<std::wstring, size_t> keyToField;
+    std::unordered_map<std::string, size_t> keyToField;
     for (auto [index, name] : std::views::enumerate(GetScanColumns()))
-        keyToField.emplace(std::move(name), static_cast<size_t>(index));
+        keyToField.emplace(WideToUtf8(name), static_cast<size_t>(index));
 
     CItem* newroot = nullptr;
     std::unordered_map<std::wstring, CItem*, string_hash, std::equal_to<>> parentMap;
-    std::unordered_map<std::wstring, std::wstring> obj;
 
     // Skip lines until '[' (start of JSON array)
     std::string linebuf;
@@ -458,20 +436,15 @@ static CItem* LoadResultsJson(std::ifstream& reader)
     }
 
     // Read each object in the array
-    while (JsonReadObject(reader, obj))
+    for (;;)
     {
         std::wstring fields[FIELD_COUNT];
-        for (auto& [key, val] : obj)
-        {
-            if (const auto it = keyToField.find(key); it != keyToField.end())
-                fields[it->second] = std::move(val);
-        }
+        if (!JsonReadObject(reader, keyToField, fields, linebuf)) break;
 
         // Each row must describe a named item that can be attached to the tree.
-        if (fields[FIELD_NAME].empty() || !BuildAndAttachItem(fields[FIELD_NAME], fields[FIELD_ATTRIBUTES_WDS],
+        if (!BuildAndAttachItem(fields[FIELD_NAME], fields[FIELD_ATTRIBUTES_WDS],
             fields[FIELD_LAST_CHANGE], fields[FIELD_SIZE_PHYSICAL], fields[FIELD_SIZE_LOGICAL], fields[FIELD_INDEX],
-            fields[FIELD_ATTRIBUTES], fields[FIELD_FILES], fields[FIELD_FOLDERS], newroot, parentMap,
-            fields[FIELD_SCAN_OUTCOME], fields[FIELD_SCAN_ERROR]))
+            fields[FIELD_ATTRIBUTES], fields[FIELD_FILES], fields[FIELD_FOLDERS], newroot, parentMap))
             reader.setstate(std::ios::failbit);
     }
 
@@ -482,10 +455,11 @@ static CItem* LoadResultsJson(std::ifstream& reader)
 
 CItem* LoadResults(const std::wstring& path)
 {
+    std::unique_ptr<char[]> buffer;
     std::ifstream reader(path);
-    std::vector<char> buffer(1ul * wds::Mi);
-    reader.rdbuf()->pubsetbuf(buffer.data(), buffer.size());
     if (!reader.is_open()) return nullptr;
+    buffer = std::make_unique_for_overwrite<char[]>(wds::Mi);
+    reader.rdbuf()->pubsetbuf(buffer.get(), wds::Mi);
 
     char bom[3] = {};
     if (reader.read(bom, 3); std::string_view(bom, 3) != "\xEF\xBB\xBF")
@@ -616,10 +590,6 @@ static bool SaveResultsCsv(std::ofstream& outf, const std::vector<const CItem*>&
             std::to_underlying(itemType),
             index);
         if (includeOwner) std::format_to(std::back_inserter(buffer), ",{}", QuoteAndConvert(item->GetOwner(true)));
-        const auto& result = item->GetScanResult();
-        std::format_to(std::back_inserter(buffer), ",{},{}",
-            QuoteAndConvert(scanOutcomes[static_cast<size_t>(result.outcome)]),
-            QuoteAndConvert(StorageSource::EscapeName(result.error, true)));
     });
 }
 
@@ -679,10 +649,7 @@ static bool SaveResultsJson(std::ofstream& outf,
         if (includeOwner)
             std::format_to(std::back_inserter(buffer), ",\r\n  {}: {}",
                 keys[FIELD_OWNER], JsonQuoteW(item->GetOwner(true)));
-        const auto& result = item->GetScanResult();
-        std::format_to(std::back_inserter(buffer), ",\r\n  {}: {},\r\n  {}: {}\r\n}}",
-            keys[keys.size() - 2], JsonQuoteW(scanOutcomes[static_cast<size_t>(result.outcome)]),
-            keys.back(), JsonQuoteW(StorageSource::EscapeName(result.error, true)));
+        buffer += "\r\n}";
     });
 }
 
@@ -703,10 +670,10 @@ bool SaveResults(const std::wstring& path, CItem* rootItem)
         : SaveResultsCsv (outf, items, cols, adjustedSizes, includeOwner);
 }
 
-static std::vector<std::tuple<std::wstring, const CItem*, bool>>
+static std::vector<std::tuple<std::wstring_view, const CItem*, bool>>
     CollectAndSortDupes(const CItemDupe* rootDupe)
 {
-    std::vector<std::tuple<std::wstring, const CItem*, bool>> dupeItems;
+    std::vector<std::tuple<std::wstring_view, const CItem*, bool>> dupeItems;
     for (const auto& dupeGroup : rootDupe->GetChildren())
         for (const auto& dupeFile : dupeGroup->GetChildren())
             if (const auto* dupeItem = dupeFile->GetLinkedItem(); dupeItem != nullptr)
@@ -726,7 +693,7 @@ static std::vector<std::tuple<std::wstring, const CItem*, bool>>
 }
 
 static bool SaveDuplicatesCsv(std::ofstream& outf, const std::vector<std::wstring>& cols,
-    const std::vector<std::tuple<std::wstring, const CItem*, bool>>& dupeItems)
+    const std::vector<std::tuple<std::wstring_view, const CItem*, bool>>& dupeItems)
 {
     return SaveCsv(outf, cols, dupeItems, true, [](const auto& dupe, std::string& buffer)
     {
@@ -746,7 +713,7 @@ static bool SaveDuplicatesCsv(std::ofstream& outf, const std::vector<std::wstrin
 
 static bool SaveDuplicatesJson(std::ofstream& outf,
     const std::vector<std::wstring>& cols,
-    const std::vector<std::tuple<std::wstring, const CItem*, bool>>& dupeItems)
+    const std::vector<std::tuple<std::wstring_view, const CItem*, bool>>& dupeItems)
 {
     // cols order: HASH, NAME, SIZE_LOGICAL, SIZE_PHYSICAL, LAST_CHANGE, ATTRIBUTES, SAMPLED_HASH
     return SaveJson(outf, cols, dupeItems, [&](const auto& dupe, const auto& keys, std::string& buffer)
@@ -793,7 +760,7 @@ bool SaveDuplicates(const std::wstring& path, const CItemDupe* rootDupe)
 // ── permissions save ──────────────────────────────────────────────────────────
 
 static bool SavePermissionsCsv(std::ofstream& outf, const std::vector<std::wstring>& cols,
-    const std::vector<const CItemPerm*>& items)
+    const std::span<const CItemPerm* const> items)
 {
     return SaveCsv(outf, cols, items, true, [](const CItemPerm* item, std::string& buffer)
     {
@@ -809,7 +776,7 @@ static bool SavePermissionsCsv(std::ofstream& outf, const std::vector<std::wstri
 }
 
 static bool SavePermissionsJson(std::ofstream& outf, const std::vector<std::wstring>& cols,
-    const std::vector<const CItemPerm*>& items)
+    const std::span<const CItemPerm* const> items)
 {
     // cols order: NAME, ACCOUNT, ACCESS, RIGHTS, APPLIES_TO, MASK, INHERITED
     return SaveJson(outf, cols, items, [&](const CItemPerm* item, const auto& keys, std::string& buffer)
@@ -827,7 +794,7 @@ static bool SavePermissionsJson(std::ofstream& outf, const std::vector<std::wstr
     });
 }
 
-bool SavePermissions(const std::wstring& path, const std::vector<const CItemPerm*>& items)
+bool SavePermissions(const std::wstring& path, const std::span<const CItemPerm* const> items)
 {
     std::ofstream outf = OpenReport(path);
     if (!outf.is_open()) return false;
