@@ -158,12 +158,12 @@ std::optional<RemoteTarget> StorageSource::Parse(const std::wstring_view path)
             [](wchar_t c) { return c < 32 || c == 127 || c == L'\\'; })) return {};
             for (const auto part : std::views::split(target.prefix, L'/'))
             {
-                const std::wstring_view component(part.begin(), part.end());
+                const std::wstring_view component(part);
                 if (component == L"." || component == L"..") return {};
             }
 
             // An encoded slash is not a directory boundary in a WebDAV resource name.
-            if (MakeLower(address.substr(offset)).contains(L"%2f")) return {};
+            if (path.find(L"%2f", offset) != path.npos || path.find(L"%2F", offset) != path.npos) return {};
             return target;
         }
         const bool azure = path.starts_with(L"azure://");
@@ -190,19 +190,17 @@ std::optional<RemoteTarget> StorageSource::Parse(const std::wstring_view path)
             return {};
         if (slash != address.npos) target.prefix = RemoteDecode(address.substr(slash + 1));
         if ((azure ? target.prefix.size() : RemoteUtf8(target.prefix).size()) > 1024) return {};
-        std::set<std::wstring> seen;
         if (!options.empty()) for (const auto part : std::views::split(options.substr(1), L'&'))
         {
-            const std::wstring_view field(part.begin(), part.end());
+            const std::wstring_view field(part);
             const auto equal = field.find(L'=');
             if (equal == field.npos) return {};
-            const std::wstring name(field.substr(0, equal));
-            if (!seen.insert(name).second) return {};
-            const auto value = RemoteDecode(field.substr(equal + 1));
-            if (std::ranges::any_of(value, [](wchar_t c) { return c < 32 || c == 127; })) return {};
-            if (name == L"region" && !azure) target.region = value;
-            else if (name == L"endpoint") target.endpoint = value;
-            else return {};
+            const auto name = field.substr(0, equal);
+            auto* value = name == L"endpoint" ? &target.endpoint :
+                !azure && name == L"region" ? &target.region : nullptr;
+            if (value == nullptr || !value->empty()) return {};
+            *value = RemoteDecode(field.substr(equal + 1));
+            if (value->empty() || std::ranges::any_of(*value, [](wchar_t c) { return c < 32 || c == 127; })) return {};
         }
         if (target.endpoint.empty() || !azure && target.region.empty()) return {};
         RemoteEndpoint(target.endpoint, azure);
@@ -232,7 +230,8 @@ std::wstring StorageSource::ItemPath(const CItem* item)
         result += part->GetNameView();
         if (part->IsTypeOrFlag(IT_DIRECTORY)) result += L'/';
     }
-    return result.append(options);
+    result.append(options);
+    return result;
 }
 
 static std::mutex remoteCredentialsMutex;

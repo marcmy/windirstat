@@ -700,17 +700,16 @@ std::wstring CItem::GetOwner(const bool force) const
     if (!force && viewState == nullptr) return {};
 
     // If visible, use cached variable
-    std::wstring tmp;
-    std::wstring & ret = viewState != nullptr ? viewState->owner : tmp;
-    if (!ret.empty()) return ret;
+    if (viewState != nullptr && !viewState->owner.empty()) return viewState->owner;
 
     // Fetch owner information from drive
     SmartPointer ps(LocalFree, static_cast<PSECURITY_DESCRIPTOR>(nullptr));
     PSID sid = nullptr;
     GetNamedSecurityInfo(GetPathLong().c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
         &sid, nullptr, nullptr, nullptr, &ps);
-    ret = GetNameFromSid(sid);
-    return ret;
+    auto owner = GetNameFromSid(sid);
+    if (viewState != nullptr) viewState->owner = owner;
+    return owner;
 }
 
 void CItem::UpwardUpdateLastChange(const FILETIME& t) noexcept
@@ -1044,7 +1043,7 @@ CItem* CItem::FindItemByPath(const std::wstring& path, const bool findAncestor,
     // Split the path into components, filtering out empty strings
     for (const auto part : std::views::split(std::wstring_view(lookupPath).substr(rootLength), wds::chrBackslash))
     {
-        const std::wstring_view component(part.begin(), part.end());
+        const std::wstring_view component(part);
         if (component.empty()) continue;
         if (current->IsLeaf()) return findAncestor ? current : nullptr;
 
@@ -1279,7 +1278,7 @@ void CItem::ScanRemoteFlat(FinderRemote& finder, BlockingQueue<CItem*>* queue)
     for (bool found = finder.FindFile(this); found; found = finder.FindNext())
     {
         queue->WaitIfSuspended();
-        const std::wstring relative = finder.GetRelativeKey();
+        const auto relative = finder.GetRelativeKey();
         size_t start = 0;
         CItem* parent = this;
         for (size_t slash = relative.find(L'/'); slash != relative.npos; slash = relative.find(L'/', start))
@@ -1306,8 +1305,8 @@ void CItem::ScanRemoteFlat(FinderRemote& finder, BlockingQueue<CItem*>* queue)
             if (start == relative.size()) parent->UpwardUpdateLastChange(finder.GetLastWriteTime());
             else
             {
-                const auto prefix = relative + L"/";
-                auto [entry, inserted] = directories.try_emplace(prefix, nullptr);
+                auto prefix = std::wstring(relative) + L"/";
+                auto [entry, inserted] = directories.try_emplace(std::move(prefix), nullptr);
                 if (inserted)
                 {
                     auto* child = CItem::Create(IT_DIRECTORY, StorageSource::EscapeName(finder.GetFileName()));

@@ -256,7 +256,7 @@ void RecoveryShared::ResolveRecyclePaths(Progress& progress, ScanResult& result,
             if (!info) continue;
             auto key = record.path;
             key[key.size() - record.name.size() + 1] = L'R';
-            const auto [entry, inserted] = recycled.try_emplace(std::move(key), *info);
+            const auto [entry, inserted] = recycled.try_emplace(std::move(key), std::move(*info));
             if (!inserted && (entry->second.size != info->size || entry->second.path != info->path))
                 entry->second.path.clear();
         }
@@ -307,7 +307,8 @@ std::wstring RecoveryShared::SafeName(const std::wstring_view name)
             c = L'_';
     }
     while (!result.empty() && (result.back() == L'.' || result.back() == L' ')) result.pop_back();
-    return result.empty() ? L"_" : result;
+    if (result.empty()) result = L'_';
+    return result;
 }
 
 RecoveryShared::OutputFile::OutputFile(const std::wstring& folder, const Record& record)

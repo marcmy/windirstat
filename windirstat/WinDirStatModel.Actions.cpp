@@ -221,9 +221,8 @@ void CWinDirStatModel::OnFilterExcludeItem()
         std::wstring value = isFile ? item->GetName() : item->GetPath();
 
         // Regex filters must read the selected name literally.
-        if (COptions::FilteringUseRegex)
-            value = std::regex_replace(value, std::wregex(LR"([.^$|()\[\]{}*+?\\])"), LR"(\$&)");
-        else value = EscapeGlobLiteral(value);
+        value = EscapeGlobLiteral(value);
+        if (COptions::FilteringUseRegex) value = GlobToRegex(value, false);
         std::wstring& current = isFile ?
             COptions::FilteringExcludeFiles.Obj() : COptions::FilteringExcludeDirs.Obj();
         if (!current.empty() && current.back() != L'\n') current += L"\r\n";
@@ -1286,7 +1285,11 @@ void CWinDirStatModel::StartScanningEngine(std::vector<CItem*> items)
 
             // Starting a stopped distribution takes seconds and memory, so only a request opens one
             auto shown = std::move(requestedWslDisks);
-            if (COptions::ScanWslDisks && !wslDisks.empty()) shown.append_range(FinderWsl::GetRunningDistros());
+            if (COptions::ScanWslDisks && !wslDisks.empty())
+            {
+                auto running = FinderWsl::GetRunningDistros();
+                shown.append_range(running | std::views::as_rvalue);
+            }
             std::erase_if(wslDisks, [&](const WslDistro& distro) { return !std::ranges::any_of(shown,
                 [&](const auto& name) { return _wcsicmp(name.c_str(), distro.name.c_str()) == 0; }); });
         }

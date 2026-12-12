@@ -83,11 +83,10 @@ enum : std::uint8_t
 };
 
 // Read one object's recognized fields, keeping the first occurrence of each key.
-static bool JsonReadObject(std::istream& in, const std::unordered_map<std::wstring, size_t>& columns,
-    std::wstring (&fields)[FIELD_COUNT])
+static bool JsonReadObject(std::istream& in, const std::unordered_map<std::string, size_t>& columns,
+    std::wstring (&fields)[FIELD_COUNT], std::string& linebuf)
 {
     std::array<bool, FIELD_COUNT> seen{};
-    std::string linebuf;
     while (std::getline(in, linebuf))
     {
         // Trim leading whitespace
@@ -102,8 +101,7 @@ static bool JsonReadObject(std::istream& in, const std::unordered_map<std::wstri
         const char* keyStart = p + 1;
         const char* colon = strchr(keyStart, ':');
         if (!colon) continue;
-        const auto field = columns.find(Localization::ConvertToWideString(JsonUnescape(
-            std::string_view(keyStart, colon))));
+        const auto field = columns.find(JsonUnescape(std::string_view(keyStart, colon)));
         if (field == columns.end() || std::exchange(seen[field->second], true)) continue;
 
         // Parse value (string or bare numeric)
@@ -349,11 +347,13 @@ static CItem* LoadResultsCsv(std::ifstream& reader)
         if (linebuf.empty()) continue;
 
         // Convert to wide string
-        line.resize(linebuf.size() + 1);
-        const int size = MultiByteToWideChar(CP_UTF8, 0, linebuf.c_str(), -1,
-            line.data(), static_cast<int>(line.size()));
-        if (size == 0) continue;
-        line.resize(size - static_cast<size_t>(1));
+        const size_t bufferSize = std::min<size_t>(linebuf.size() + 1, INT_MAX);
+        int written = 0;
+        line.resize_and_overwrite(bufferSize, [&](wchar_t* data, const size_t capacity) noexcept {
+            written = MultiByteToWideChar(CP_UTF8, 0, linebuf.c_str(), -1, data, static_cast<int>(capacity));
+            return written ? static_cast<size_t>(written - 1) : 0uz;
+        });
+        if (written == 0) continue;
 
         // Parse all fields
         for (size_t pos = 0; ; ++pos) [[msvc::forceinline_calls]]
@@ -409,8 +409,8 @@ static CItem* LoadResultsCsv(std::ifstream& reader)
         }
     }
 
+    if (reader.bad() || !reader.eof()) { delete newroot; return nullptr; }
     FinalizeImportedResults(newroot);
-
     return newroot;
 }
 
@@ -419,9 +419,9 @@ static CItem* LoadResultsCsv(std::ifstream& reader)
 static CItem* LoadResultsJson(std::ifstream& reader)
 {
     // Build the same column-name → field-index mapping reused from CSV
-    std::unordered_map<std::wstring, size_t> keyToField;
+    std::unordered_map<std::string, size_t> keyToField;
     for (auto [index, name] : std::views::enumerate(GetScanColumns()))
-        keyToField.emplace(std::move(name), static_cast<size_t>(index));
+        keyToField.emplace(WideToUtf8(name), static_cast<size_t>(index));
 
     CItem* newroot = nullptr;
     std::unordered_map<std::wstring, CItem*, string_hash, std::equal_to<>> parentMap;
@@ -439,7 +439,7 @@ static CItem* LoadResultsJson(std::ifstream& reader)
     for (;;)
     {
         std::wstring fields[FIELD_COUNT];
-        if (!JsonReadObject(reader, keyToField, fields)) break;
+        if (!JsonReadObject(reader, keyToField, fields, linebuf)) break;
 
         // Each row must describe a named item that can be attached to the tree.
         if (!BuildAndAttachItem(fields[FIELD_NAME], fields[FIELD_ATTRIBUTES_WDS],
@@ -455,10 +455,11 @@ static CItem* LoadResultsJson(std::ifstream& reader)
 
 CItem* LoadResults(const std::wstring& path)
 {
+    std::unique_ptr<char[]> buffer;
     std::ifstream reader(path);
-    std::vector<char> buffer(1ul * wds::Mi);
-    reader.rdbuf()->pubsetbuf(buffer.data(), buffer.size());
     if (!reader.is_open()) return nullptr;
+    buffer = std::make_unique_for_overwrite<char[]>(wds::Mi);
+    reader.rdbuf()->pubsetbuf(buffer.get(), wds::Mi);
 
     char bom[3] = {};
     if (reader.read(bom, 3); std::string_view(bom, 3) != "\xEF\xBB\xBF")

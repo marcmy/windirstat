@@ -70,17 +70,9 @@ std::wstring GetLocaleString(const LCTYPE lctype, const std::wstring& localeName
 
 std::wstring GetLocaleLanguage(const LANGID langid)
 {
-    // Check if this is a neutral language (no specific region)
-    if (SUBLANGID(langid) == SUBLANG_NEUTRAL)
-    {
-        // Use just the language name without the full display name
-        const std::wstring s = GetLocaleString(LOCALE_SENGLISHLANGUAGENAME, langid);
-        const std::wstring n = GetLocaleString(LOCALE_SNATIVELANGUAGENAME, langid);
-        return s + L" - " + n;
-    }
-
-    const std::wstring s = GetLocaleString(LOCALE_SENGLISHDISPLAYNAME, langid);
-    const std::wstring n = GetLocaleString(LOCALE_SNATIVEDISPLAYNAME, langid);
+    const bool neutral = SUBLANGID(langid) == SUBLANG_NEUTRAL;
+    const auto s = GetLocaleString(neutral ? LOCALE_SENGLISHLANGUAGENAME : LOCALE_SENGLISHDISPLAYNAME, langid);
+    const auto n = GetLocaleString(neutral ? LOCALE_SNATIVELANGUAGENAME : LOCALE_SNATIVEDISPLAYNAME, langid);
     return s + L" - " + n;
 }
 
@@ -146,7 +138,8 @@ std::wstring FormatFileTime(const FILETIME& t, const bool seconds) noexcept
     const LCID lcid = COptions::GetLocaleForFormatting();
 
     std::array<WCHAR, 64> date;
-    GetDateFormat(lcid, DATE_SHORTDATE, &st, nullptr, date.data(), std::ssize(date));
+    const int dateSize = GetDateFormat(lcid, DATE_SHORTDATE, &st, nullptr, date.data(), std::ssize(date));
+    if (dateSize == 0) return {};
 
     const bool showSeconds = seconds || COptions::ShowTimeSeconds;
     const DWORD timeFlags = showSeconds ? 0 : TIME_NOSECONDS;
@@ -186,7 +179,7 @@ std::wstring FormatFileTime(const FILETIME& t, const bool seconds) noexcept
     }
     time.pop_back();
 
-    return std::wstring(date.data()) + L"  " + time;
+    return std::wstring(date.data(), dateSize - 1) + L"  " + time;
 }
 
 static constexpr struct { DWORD flag; wchar_t code; } attributeCodes[] =
@@ -326,9 +319,8 @@ std::wstring& TrimString(std::wstring& s, const wchar_t c, const bool endOnly) n
     return s;
 }
 
-std::wstring MakeLower(const std::wstring& s)
+std::wstring MakeLower(std::wstring lower)
 {
-    std::wstring lower = s;
     _wcslwr_s(lower.data(), lower.size() + 1);
     return lower;
 }
@@ -336,15 +328,17 @@ std::wstring MakeLower(const std::wstring& s)
 std::wstring JoinString(const std::vector<std::wstring>& items, const WCHAR delim)
 {
     if (items.empty()) return {};
-    size_t len = 0;
-    for (const auto& item : items) len += item.size() + 1;
+    size_t len = items.size();
+    for (const auto& item : items) len += item.size();
     std::wstring result;
-    result.reserve(len);
-    for (const auto& item : items)
-    {
-        if (!result.empty()) result += delim;
-        result += item;
-    }
+    result.resize_and_overwrite(len, [&](wchar_t* out, const size_t size) noexcept {
+        for (const auto& item : items)
+        {
+            out = std::copy(item.begin(), item.end(), out);
+            *out++ = delim;
+        }
+        return size - 1;
+    });
     return result;
 }
 
@@ -460,13 +454,17 @@ FILETIME CurrentSystemFileTime() noexcept
 std::wstring GetCOMSPEC()
 {
     std::array<WCHAR, MAX_PATH> cmd;
-    if (::GetEnvironmentVariable(L"COMSPEC", cmd.data(), std::ssize(cmd)) == 0)
-    {
-        VTRACE(L"COMSPEC not set.");
-        return L"cmd.exe";
-    }
+    DWORD size = GetEnvironmentVariable(L"COMSPEC", cmd.data(), std::ssize(cmd));
+    if (size != 0 && size < cmd.size()) return { cmd.data(), size };
 
-    return cmd.data();
+    for (std::wstring path; size != 0; )
+    {
+        path.resize(size);
+        size = GetEnvironmentVariable(L"COMSPEC", path.data(), size);
+        if (size != 0 && size < path.size()) { path.resize(size); return path; }
+    }
+    VTRACE(L"COMSPEC not set.");
+    return L"cmd.exe";
 }
 
 const std::wstring& GetSysDirectory() noexcept
@@ -750,17 +748,18 @@ std::wstring GetAppTitle()
 
 std::wstring GetAppFileName(const std::wstring& ext)
 {
-    std::wstring s(MAX_PATH, wds::chrNull);
-    ::GetModuleFileName(nullptr, s.data(), MAX_PATH);
-    s.resize(wcslen(s.data()));
+    static const std::wstring path = [] {
+        std::wstring buffer(MAX_PATH, wds::chrNull);
+        DWORD length;
+        while ((length = GetModuleFileName(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()))) == buffer.size())
+            buffer.resize(buffer.size() * 2);
+        buffer.resize(length);
+        return buffer;
+    }();
 
-    // optional substitute extension
-    if (!ext.empty())
-    {
-        return std::filesystem::path(s).replace_extension(ext);
-    }
-
-    return s;
+    // Substitute the extension when requested.
+    if (!ext.empty()) return std::filesystem::path(path).replace_extension(ext);
+    return path;
 }
 
 std::wstring GetAppFolder()
